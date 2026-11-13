@@ -78,3 +78,45 @@ impl Rgba {
         let l = |a: u8, b: u8| (a as f32 + (b as f32 - a as f32) * t) as u8;
         Rgba(l(self.0, other.0), l(self.1, other.1), l(self.2, other.2), l(self.3, other.3))
     }
+}
+
+impl Serialize for Rgba {
+    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        s.serialize_str(&self.hex())
+    }
+}
+
+impl<'de> Deserialize<'de> for Rgba {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let s = String::deserialize(d)?;
+        Rgba::parse_hex(&s).ok_or_else(|| serde::de::Error::custom(format!("bad color {s}")))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hex_roundtrip() {
+        let c = Rgba::rgb(232, 184, 75);
+        assert_eq!(c.hex(), "#E8B84B");
+        assert_eq!(Rgba::parse_hex("#e8b84b"), Some(c));
+        assert_eq!(Rgba::parse_hex("E8B84B"), Some(c));
+        assert_eq!(Rgba::parse_hex("#fff"), Some(Rgba::WHITE));
+        assert_eq!(
+            Rgba::parse_hex("#11223380"),
+            Some(Rgba(0x11, 0x22, 0x33, 0x80))
+        );
+        assert!(Rgba::parse_hex("zz").is_none());
+    }
+
+    #[test]
+    fn malformed_multibyte_input_does_not_panic() {
+        // A hostile or corrupted document must never take the process down.
+        assert_eq!(Rgba::parse_hex("\u{1F600}\u{1F600}"), None);
+        assert_eq!(Rgba::parse_hex("h\u{e9}llo!"), None);
+        assert_eq!(Rgba::parse_hex("#\u{00e9}\u{00e9}\u{00e9}"), None);
+        assert_eq!(Rgba::parse_hex(""), None);
+    }
+}
