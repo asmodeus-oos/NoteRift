@@ -502,4 +502,452 @@ fn font_picker(
     );
     push(hits, fld, Act::FocusFontSearch, Cursor::IBeam);
 
-    let list = Rect
+    let list = Rect::new(r.x + 6.0, r.y + 74.0, r.w - 12.0, r.h - 84.0);
+    let row_h = 38.0;
+    let max_scroll = ((fonts.len() as f32 * row_h) - list.h).max(0.0);
+    let scroll = scroll.clamp(0.0, max_scroll);
+    gfx.clip(list);
+    let first = (scroll / row_h).floor().max(0.0) as usize;
+    let last = ((scroll + list.h) / row_h).ceil() as usize + 1;
+    let current = app
+        .eff_fmt()
+        .font
+        .clone()
+        .unwrap_or_else(|| app.tab().doc.default_font.clone());
+    for i in first..last.min(fonts.len()) {
+        let name = &fonts[i];
+        let ry = list.y + i as f32 * row_h - scroll;
+        let rr = Rect::new(list.x + 4.0, ry + 1.0, list.w - 12.0, row_h - 2.0);
+        let hot = hover_row(app, rr);
+        row_bg(gfx, theme, app, rr, hot);
+        if *name == current {
+            gfx.fill_rrect(
+                Rect::new(rr.x + 1.0, rr.y + 8.0, 2.5, rr.h - 16.0),
+                1.2,
+                theme.accent,
+            );
+        }
+        gfx.draw_text(
+            name,
+            Rect::new(rr.x + 12.0, rr.y + 5.0, rr.w - 78.0, 20.0),
+            name,
+            13.5,
+            false,
+            false,
+            if hot { theme.text } else { theme.text_muted },
+            0,
+        );
+        gfx.draw_text(
+            "Ag",
+            Rect::new(rr.right() - 54.0, rr.y + 4.0, 48.0, 22.0),
+            name,
+            15.0,
+            false,
+            false,
+            theme.text_faint,
+            2,
+        );
+        push(hits, rr, Act::FontItem(i), Cursor::Hand);
+    }
+    if fonts.is_empty() {
+        gfx.draw_text(
+            "No fonts match",
+            Rect::new(list.x + 10.0, list.y + 10.0, list.w - 20.0, 20.0),
+            "Segoe UI",
+            12.0,
+            false,
+            false,
+            theme.text_faint,
+            0,
+        );
+    }
+    gfx.unclip();
+
+    if max_scroll > 0.0 {
+        let track = Rect::new(r.right() - 8.0, list.y, 4.0, list.h);
+        gfx.fill_rrect(track, 2.0, theme.hairline);
+        let frac = list.h / (fonts.len() as f32 * row_h).max(1.0);
+        let th = (track.h * frac).max(24.0);
+        let ty = track.y + (track.h - th) * (scroll / max_scroll).clamp(0.0, 1.0);
+        gfx.fill_rrect(Rect::new(track.x, ty, 4.0, th), 2.0, theme.scrollbar);
+    }
+}
+
+// ----------------------------------------------------------------- line height
+
+fn line_height(app: &App, gfx: &mut Gfx, hits: &mut Vec<Hit>, theme: &Theme, w: f32, h: f32) {
+    let anchor = app
+        .hit_act(Act::LineHeight)
+        .unwrap_or(Rect::new(200.0, 88.0, 30.0, 30.0));
+    let width = 208.0f32;
+    let row_h = 34.0f32;
+    let height = 26.0 + row_h * LineHeight::ALL.len() as f32;
+    let (x, y) = clamp_pos(anchor.x - width + anchor.w, anchor.bottom() + 6.0, width, height, w, h);
+    let r = Rect::new(x, y, width, height);
+    push(hits, Rect::new(0.0, 0.0, w, h), Act::Dismiss, Cursor::Arrow);
+    panel(gfx, theme, r);
+    gfx.draw_text(
+        "Line height",
+        Rect::new(r.x + 14.0, r.y + 9.0, 150.0, 16.0),
+        "Segoe UI",
+        11.0,
+        true,
+        false,
+        theme.text_faint,
+        0,
+    );
+    let block = app.tab().doc.block_at(app.tab().sel.caret);
+    for (i, lh) in LineHeight::ALL.iter().enumerate() {
+        let rr = Rect::new(r.x + 6.0, r.y + 26.0 + i as f32 * row_h, r.w - 12.0, row_h - 2.0);
+        let hot = hover_row(app, rr);
+        row_bg(gfx, theme, app, rr, hot);
+        gfx.draw_text(
+            lh.label(),
+            Rect::new(rr.x + 12.0, rr.y + 7.0, rr.w - 48.0, 18.0),
+            "Segoe UI",
+            12.5,
+            false,
+            false,
+            theme.text,
+            0,
+        );
+        if block.line_height == *lh {
+            gfx.fill_circle(rr.right() - 18.0, rr.y + rr.h * 0.5, 3.2, theme.accent);
+        }
+        push(hits, rr, Act::LineHeightItem(i), Cursor::Hand);
+    }
+}
+
+
+fn color_picker(
+    app: &App,
+    gfx: &mut Gfx,
+    hits: &mut Vec<Hit>,
+    now: f64,
+    theme: &Theme,
+    w: f32,
+    h: f32,
+    tf: &TextField,
+    highlight: bool,
+) {
+    let anchor_act = if highlight {
+        Act::HighlightColor
+    } else {
+        Act::TextColor
+    };
+    let anchor = app
+        .hit_act(anchor_act)
+        .unwrap_or(Rect::new(300.0, 88.0, 30.0, 30.0));
+    let width = 264.0f32;
+    let sw = 34.0f32;
+    let gap = 8.0f32;
+    let cols = 6usize;
+    let rows = 2usize;
+    let grid_h = rows as f32 * sw + (rows as f32 - 1.0) * gap;
+    let height = 46.0 + grid_h + 54.0;
+    // Centred on its toolbar button, not edge-aligned.
+    let (x, y) = clamp_pos(
+        anchor.x + (anchor.w - width) * 0.5,
+        anchor.bottom() + 6.0,
+        width,
+        height,
+        w,
+        h,
+    );
+    let r = Rect::new(x, y, width, height);
+    push(hits, Rect::new(0.0, 0.0, w, h), Act::Dismiss, Cursor::Arrow);
+    panel(gfx, theme, r);
+    gfx.draw_text(
+        if highlight { "Highlight" } else { "Text colour" },
+        Rect::new(r.x + 14.0, r.y + 9.0, 160.0, 18.0),
+        "Segoe UI Variable Display",
+        13.0,
+        true,
+        false,
+        theme.text,
+        0,
+    );
+    let current = if highlight {
+        app.eff_fmt().highlight
+    } else {
+        app.eff_fmt().color
+    };
+    if let Some(c) = current {
+        gfx.fill_rrect(
+            Rect::new(r.right() - 46.0, r.y + 9.0, 32.0, 18.0),
+            5.0,
+            c,
+        );
+        gfx.stroke_rrect(
+            Rect::new(r.right() - 46.0, r.y + 9.0, 32.0, 18.0),
+            5.0,
+            theme.hairline_strong,
+            1.0,
+        );
+    }
+
+    let grid_x = r.x + (r.w - (cols as f32 * sw + (cols as f32 - 1.0) * gap)) * 0.5;
+    let grid_y = r.y + 40.0;
+    let swatches: &[Rgba] = if highlight {
+        &HIGHLIGHT_SWATCHES
+    } else {
+        &TEXT_SWATCHES
+    };
+    for i in 0..(cols * rows).min(swatches.len()) {
+        let cx = grid_x + (i % cols) as f32 * (sw + gap);
+        let cy = grid_y + (i / cols) as f32 * (sw + gap);
+        let sr = Rect::new(cx, cy, sw, sw);
+        let hot = hover_row(app, sr);
+        let c = swatches[i];
+        if c.3 < 255 {
+            // checkerboard under translucent swatches
+            gfx.fill_rrect(sr, 7.0, theme.card);
+            let half = sw * 0.5;
+            gfx.fill_rect(Rect::new(sr.x, sr.y, half, half), Rgba::rgba(0, 0, 0, 0x10));
+            gfx.fill_rect(
+                Rect::new(sr.x + half, sr.y + half, half, half),
+                Rgba::rgba(0, 0, 0, 0x10),
+            );
+        }
+        gfx.fill_rrect(sr, 7.0, c);
+        gfx.stroke_rrect(
+            sr,
+            7.0,
+            if hot {
+                theme.accent
+            } else {
+                theme.hairline_strong
+            },
+            if hot { 2.0 } else { 1.0 },
+        );
+        push(
+            hits,
+            sr,
+            if highlight {
+                Act::SwatchHighlight(i)
+            } else {
+                Act::SwatchText(i)
+            },
+            Cursor::Hand,
+        );
+    }
+
+    let fy = grid_y + grid_h + 14.0;
+    let fld = Rect::new(r.x + 10.0, fy, r.w - 92.0, 32.0);
+    field_box(gfx, theme, fld, &tf.value, tf.placeholder, tf.cursor, true, now);
+    push(hits, fld, Act::FocusHex, Cursor::IBeam);
+    let btn = Rect::new(r.right() - 76.0, fy, 66.0, 32.0);
+    button(
+        gfx,
+        theme,
+        app,
+        hits,
+        btn,
+        "Apply",
+        if highlight {
+            Act::HexApplyHighlight
+        } else {
+            Act::HexApplyText
+        },
+        true,
+        false,
+    );
+}
+
+// --------------------------------------------------------------------- export
+
+fn export_menu(app: &App, gfx: &mut Gfx, hits: &mut Vec<Hit>, theme: &Theme, w: f32, h: f32) {
+    let anchor = app
+        .hit_act(Act::Export)
+        .unwrap_or(Rect::new(760.0, 88.0, 30.0, 30.0));
+    let width = 246.0f32;
+    let row_h = 46.0f32;
+    let height = 52.0 + row_h * 4.0;
+    let (x, y) = clamp_pos(anchor.x - width + anchor.w, anchor.bottom() + 6.0, width, height, w, h);
+    let r = Rect::new(x, y, width, height);
+    push(hits, Rect::new(0.0, 0.0, w, h), Act::Dismiss, Cursor::Arrow);
+    panel(gfx, theme, r);
+    gfx.draw_text(
+        "Share & export",
+        Rect::new(r.x + 14.0, r.y + 9.0, 150.0, 16.0),
+        "Segoe UI",
+        11.0,
+        true,
+        false,
+        theme.text_faint,
+        0,
+    );
+    let items = [
+        ("PDF document", "Vector text, selectable, A4"),
+        ("Markdown", "CommonMark, drops styling"),
+        ("Plain text", "Unstyled .txt, no formatting"),
+        ("JSON", "Lossless .noterift model"),
+    ];
+    for (i, (name, sub)) in items.iter().enumerate() {
+        let rr = Rect::new(r.x + 6.0, r.y + 30.0 + i as f32 * row_h, r.w - 12.0, row_h - 4.0);
+        let hot = hover_row(app, rr);
+        row_bg(gfx, theme, app, rr, hot);
+        gfx.draw_text(
+            name,
+            Rect::new(rr.x + 12.0, rr.y + 4.0, rr.w - 24.0, 18.0),
+            "Segoe UI",
+            12.5,
+            false,
+            false,
+            theme.text,
+            0,
+        );
+        gfx.draw_text(
+            sub,
+            Rect::new(rr.x + 12.0, rr.y + 21.0, rr.w - 24.0, 16.0),
+            "Segoe UI",
+            10.5,
+            false,
+            false,
+            theme.text_faint,
+            0,
+        );
+        if hot {
+            gfx.fill_rrect(
+                Rect::new(rr.right() - 22.0, rr.y + rr.h * 0.5 - 2.0, 4.0, 4.0),
+                2.0,
+                theme.accent,
+            );
+        }
+        push(hits, rr, Act::ExportItem(i), Cursor::Hand);
+    }
+}
+
+// -------------------------------------------------------------------- dialogs
+
+fn confirm_delete(app: &App, gfx: &mut Gfx, hits: &mut Vec<Hit>, theme: &Theme, w: f32, h: f32) {
+    let all = Rect::new(0.0, 0.0, w, h);
+    backdrop(gfx, theme, all);
+    push(hits, all, Act::Dismiss, Cursor::Arrow);
+    let r = Rect::new((w - 400.0) * 0.5, (h - 190.0) * 0.5, 400.0, 190.0);
+    panel(gfx, theme, r);
+    icons::icon(
+        gfx,
+        Icon::Trash,
+        Rect::new(r.x + 20.0, r.y + 20.0, 18.0, 18.0),
+        theme.danger,
+    );
+    let saved = !app.tab().path.as_os_str().is_empty();
+    gfx.draw_text(
+        if saved {
+            "Delete this note?"
+        } else {
+            "Discard this note?"
+        },
+        Rect::new(r.x + 48.0, r.y + 18.0, r.w - 68.0, 22.0),
+        "Segoe UI Variable Display",
+        15.5,
+        true,
+        false,
+        theme.text,
+        0,
+    );
+    let body = if saved {
+        "The file moves to the Recycle Bin, where you can restore it."
+    } else {
+        "This note has never been saved. Closing it discards its contents."
+    };
+    gfx.draw_text_wrapped(
+        body,
+        Rect::new(r.x + 48.0, r.y + 46.0, r.w - 72.0, 52.0),
+        "Segoe UI",
+        12.0,
+        false,
+        false,
+        theme.text_muted,
+    );
+    let name = app.tab().title();
+    gfx.draw_text(
+        &name,
+        Rect::new(r.x + 48.0, r.y + 98.0, r.w - 72.0, 18.0),
+        "Segoe UI",
+        12.0,
+        true,
+        false,
+        theme.text,
+        0,
+    );
+    let cancel = Rect::new(r.right() - 210.0, r.bottom() - 50.0, 92.0, 34.0);
+    let del = Rect::new(r.right() - 108.0, r.bottom() - 50.0, 92.0, 34.0);
+    button(gfx, theme, app, hits, cancel, "Cancel", Act::ConfirmDeleteNo, false, false);
+    button(
+        gfx,
+        theme,
+        app,
+        hits,
+        del,
+        if saved { "Delete" } else { "Discard" },
+        Act::ConfirmDeleteYes,
+        false,
+        true,
+    );
+}
+
+fn print_sheet(
+    app: &App,
+    gfx: &mut Gfx,
+    hits: &mut Vec<Hit>,
+    theme: &Theme,
+    w: f32,
+    h: f32,
+    st: &PrintState,
+) {
+    let all = Rect::new(0.0, 0.0, w, h);
+    backdrop(gfx, theme, all);
+    push(hits, all, Act::Dismiss, Cursor::Arrow);
+
+    let cw = 764.0f32.min(w - 48.0);
+    let ch = 460.0f32.min(h - 48.0);
+    let r = Rect::new((w - cw) * 0.5, (h - ch) * 0.5, cw, ch);
+    panel(gfx, theme, r);
+
+    // ---- header
+    gfx.draw_text(
+        "Print",
+        Rect::new(r.x + 28.0, r.y + 20.0, 200.0, 24.0),
+        "Segoe UI Variable Display",
+        17.0,
+        true,
+        false,
+        theme.text,
+        0,
+    );
+    let title = app.tab().title();
+    gfx.draw_text(
+        &title,
+        Rect::new(r.x + 28.0, r.y + 46.0, cw - 120.0, 16.0),
+        "Segoe UI",
+        11.5,
+        false,
+        false,
+        theme.text_faint,
+        0,
+    );
+    let close = Rect::new(r.right() - 44.0, r.y + 16.0, 28.0, 28.0);
+    if hover_row(app, close) {
+        gfx.fill_rrect(close, 6.0, theme.control_hover);
+    }
+    icons::icon(gfx, Icon::Close, close.inset(7.0, 7.0), theme.text_muted);
+    push(hits, close, Act::PrintClose, Cursor::Hand);
+    gfx.line(
+        r.x + 28.0,
+        r.y + 74.0,
+        r.right() - 28.0,
+        r.y + 74.0,
+        theme.hairline,
+        1.0,
+    );
+
+    // ---- paper preview (left)
+    let pw = 246.0f32;
+    let ph = 312.0f32;
+    let paper = Rect::new(r.x + 28.0, r.y + 96.0, pw, ph);
+    gfx.fill_rrect(paper.offset(0.0, 4.0), 6.0, theme.shadow.mul_alpha(0.40));
+    gfx.fill_rect(paper, Rgba::WHITE);
+    gfx.stroke_rect(paper, Rgba::rgba(0, 0, 0, 0x1A), 1.0);
+    // The preview is 246 px wide: thousands 
