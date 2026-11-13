@@ -742,4 +742,382 @@ pub fn act_from_key(key: usize) -> Option<Act> {
 
 // ------------------------------------------------------------------- text range
 
-#[windows::core::implement(ITextRang
+#[windows::core::implement(ITextRangeProvider)]
+pub struct RangeProvider {
+    model: Arc<UiaModel>,
+    doc: IRawElementProviderSimple,
+    start: AtomicUsize,
+    end: AtomicUsize,
+}
+
+impl RangeProvider {
+    fn text(&self) -> String {
+        self.model.snapshot().text
+    }
+
+    fn child(&self, start: usize, end: usize) -> ITextRangeProvider {
+        RangeProvider {
+            model: self.model.clone(),
+            doc: self.doc.clone(),
+            start: AtomicUsize::new(start),
+            end: AtomicUsize::new(end),
+        }
+        .into()
+    }
+
+    fn set(&self, start: usize, end: usize) {
+        let len = utf16_len(&self.text());
+        self.start.store(start.min(len), Ordering::Relaxed);
+        self.end.store(end.min(len), Ordering::Relaxed);
+    }
+
+    fn set_endpoint(&self, endpoint: TextPatternRangeEndpoint, value: usize) {
+        if endpoint == TextPatternRangeEndpoint_Start {
+            self.start.store(value, Ordering::Relaxed);
+        } else {
+            self.end.store(value, Ordering::Relaxed);
+        }
+    }
+}
+
+impl ITextRangeProvider_Impl for RangeProvider_Impl {
+    fn Clone(&self) -> windows::core::Result<ITextRangeProvider> {
+        Ok(self.child(
+            self.start.load(Ordering::Relaxed),
+            self.end.load(Ordering::Relaxed),
+        ))
+    }
+
+    fn Compare(&self, range: Option<&ITextRangeProvider>) -> windows::core::Result<BOOL> {
+        let Some(other) = range else {
+            return Err(Error::from_hresult(E_INVALIDARG));
+        };
+        // The document is the only text provider in this window, so any range
+        // handed back to Compare belongs to this implementation.
+        let p = unsafe { windows::core::AsImpl::<RangeProvider>::as_impl_ptr(other) };
+        let other = unsafe { p.as_ref() };
+        let equal = (self.start.load(Ordering::Relaxed), self.end.load(Ordering::Relaxed))
+            == (
+                other.start.load(Ordering::Relaxed),
+                other.end.load(Ordering::Relaxed),
+            );
+        Ok(BOOL(if equal { 1 } else { 0 }))
+    }
+
+    fn CompareEndpoints(
+        &self,
+        endpoint: TextPatternRangeEndpoint,
+        targetrange: Option<&ITextRangeProvider>,
+        targetendpoint: TextPatternRangeEndpoint,
+    ) -> windows::core::Result<i32> {
+        let Some(other) = targetrange else {
+            return Err(Error::from_hresult(E_INVALIDARG));
+        };
+        let p = unsafe { windows::core::AsImpl::<RangeProvider>::as_impl_ptr(other) };
+        let other = unsafe { p.as_ref() };
+        let a = if endpoint == TextPatternRangeEndpoint_Start {
+            self.start.load(Ordering::Relaxed)
+        } else {
+            self.end.load(Ordering::Relaxed)
+        };
+        let b = if targetendpoint == TextPatternRangeEndpoint_Start {
+            other.start.load(Ordering::Relaxed)
+        } else {
+            other.end.load(Ordering::Relaxed)
+        };
+        Ok(match a.cmp(&b) {
+            std::cmp::Ordering::Less => -1,
+            std::cmp::Ordering::Equal => 0,
+            std::cmp::Ordering::Greater => 1,
+        })
+    }
+
+    fn ExpandToEnclosingUnit(&self, unit: TextUnit) -> windows::core::Result<()> {
+        let text = self.text();
+        let len = utf16_len(&text);
+        let mut start = self.start.load(Ordering::Relaxed).min(len);
+        let mut end = self.end.load(Ordering::Relaxed).min(len);
+        if unit == TextUnit_Character {
+            start = prev_char(&text, start);
+            end = next_char(&text, end);
+        } else if unit == TextUnit_Word {
+            start = word_start(&text, start);
+            end = word_end(&text, end.max(start));
+        } else if unit == TextUnit_Line || unit == TextUnit_Paragraph {
+            start = line_start(&text, start);
+            end = line_end(&text, end);
+        } else if unit == TextUnit_Document {
+            start = 0;
+            end = len;
+        }
+        self.set(start, end);
+        Ok(())
+    }
+
+    fn FindAttribute(
+        &self,
+        _attributeid: UIA_TEXTATTRIBUTE_ID,
+        _val: &VARIANT,
+        _backward: BOOL,
+    ) -> windows::core::Result<ITextRangeProvider> {
+        Err(Error::from_hresult(E_NOTIMPL))
+    }
+
+    fn FindText(
+        &self,
+        text: &BSTR,
+        backward: BOOL,
+        ignorecase: BOOL,
+    ) -> windows::core::Result<ITextRangeProvider> {
+        let needle = text.to_string();
+        if needle.is_empty() {
+            return Err(Error::from_hresult(E_INVALIDARG));
+        }
+        let hay = self.text();
+        let found = if ignorecase.as_bool() {
+            hay.to_lowercase().find(&needle.to_lowercase())
+        } else {
+            hay.find(&needle)
+        };
+        let Some(byte) = found else {
+            return Err(Error::from_hresult(E_INVALIDARG));
+        };
+        let start = utf16_len(&hay[..byte]);
+        let end = start + utf16_len(&needle);
+        let _ = backward;
+        Ok(self.child(start, end))
+    }
+
+    fn GetAttributeValue(
+        &self,
+        _attributeid: UIA_TEXTATTRIBUTE_ID,
+    ) -> windows::core::Result<VARIANT> {
+        Ok(VARIANT::default())
+    }
+
+    fn GetBoundingRectangles(&self) -> windows::core::Result<*mut SAFEARRAY> {
+        // Text geometry lives in DirectWrite layouts that UIA cannot see; an
+        // empty array tells clients this range has no on-screen rectangles
+        // instead of failing the whole read.
+        Ok(unsafe { f8_array(&[]) })
+    }
+
+    fn GetEnclosingElement(&self) -> windows::core::Result<IRawElementProviderSimple> {
+        Ok(self.doc.clone())
+    }
+
+    fn GetText(&self, maxlength: i32) -> windows::core::Result<BSTR> {
+        let text = self.text();
+        let start = self.start.load(Ordering::Relaxed);
+        let end = self.end.load(Ordering::Relaxed);
+        let mut s = slice16(&text, start, end);
+        if maxlength > 0 {
+            let units: Vec<u16> = s.encode_utf16().take(maxlength as usize).collect();
+            s = String::from_utf16_lossy(&units);
+        }
+        Ok(BSTR::from(&s))
+    }
+
+    fn Move(&self, unit: TextUnit, count: i32) -> windows::core::Result<i32> {
+        let text = self.text();
+        let len = utf16_len(&text);
+        if count == 0 {
+            return Ok(0);
+        }
+        if unit == TextUnit_Document {
+            self.set(0, len);
+            return Ok(1);
+        }
+        let mut pos = self.start.load(Ordering::Relaxed).min(len);
+        let forward = count > 0;
+        let mut moved = 0i32;
+        for _ in 0..count.unsigned_abs() {
+            let next = step(&text, unit, pos, forward, len);
+            if next == pos {
+                break;
+            }
+            pos = next;
+            moved += if forward { 1 } else { -1 };
+        }
+        self.set(pos, pos);
+        Ok(moved)
+    }
+
+    fn MoveEndpointByUnit(
+        &self,
+        endpoint: TextPatternRangeEndpoint,
+        unit: TextUnit,
+        count: i32,
+    ) -> windows::core::Result<i32> {
+        let text = self.text();
+        let len = utf16_len(&text);
+        let mut pos = if endpoint == TextPatternRangeEndpoint_Start {
+            self.start.load(Ordering::Relaxed)
+        } else {
+            self.end.load(Ordering::Relaxed)
+        }
+        .min(len);
+        if unit == TextUnit_Document {
+            pos = if count > 0 { len } else { 0 };
+            self.set_endpoint(endpoint, pos);
+            return Ok(1);
+        }
+        let forward = count > 0;
+        let mut moved = 0i32;
+        for _ in 0..count.unsigned_abs() {
+            let next = step(&text, unit, pos, forward, len);
+            if next == pos {
+                break;
+            }
+            pos = next;
+            moved += if forward { 1 } else { -1 };
+        }
+        self.set_endpoint(endpoint, pos);
+        Ok(moved)
+    }
+
+    fn MoveEndpointByRange(
+        &self,
+        endpoint: TextPatternRangeEndpoint,
+        targetrange: Option<&ITextRangeProvider>,
+        targetendpoint: TextPatternRangeEndpoint,
+    ) -> windows::core::Result<()> {
+        let Some(other) = targetrange else {
+            return Err(Error::from_hresult(E_INVALIDARG));
+        };
+        let p = unsafe { windows::core::AsImpl::<RangeProvider>::as_impl_ptr(other) };
+        let other = unsafe { p.as_ref() };
+        let v = if targetendpoint == TextPatternRangeEndpoint_Start {
+            other.start.load(Ordering::Relaxed)
+        } else {
+            other.end.load(Ordering::Relaxed)
+        };
+        self.set_endpoint(endpoint, v);
+        Ok(())
+    }
+
+    fn Select(&self) -> windows::core::Result<()> {
+        self.model.request_selection(
+            self.start.load(Ordering::Relaxed),
+            self.end.load(Ordering::Relaxed),
+        );
+        Ok(())
+    }
+
+    fn AddToSelection(&self) -> windows::core::Result<()> {
+        Ok(())
+    }
+
+    fn RemoveFromSelection(&self) -> windows::core::Result<()> {
+        Ok(())
+    }
+
+    fn ScrollIntoView(&self, _aligntotop: BOOL) -> windows::core::Result<()> {
+        self.model.request_selection(
+            self.start.load(Ordering::Relaxed),
+            self.end.load(Ordering::Relaxed),
+        );
+        Ok(())
+    }
+
+    fn GetChildren(&self) -> windows::core::Result<*mut SAFEARRAY> {
+        Ok(unsafe { unknown_array(&[]) })
+    }
+}
+
+fn step(text: &str, unit: TextUnit, pos: usize, forward: bool, len: usize) -> usize {
+    if forward {
+        if unit == TextUnit_Line || unit == TextUnit_Paragraph {
+            let e = line_end(text, pos);
+            if e >= len {
+                len
+            } else {
+                e + 1
+            }
+        } else if unit == TextUnit_Word {
+            word_end(text, pos)
+        } else {
+            next_char(text, pos)
+        }
+    } else if unit == TextUnit_Line || unit == TextUnit_Paragraph {
+        let s = line_start(text, pos);
+        s.saturating_sub(1).min(s)
+    } else if unit == TextUnit_Word {
+        word_start(text, pos.saturating_sub(1))
+    } else {
+        prev_char(text, pos)
+    }
+}
+
+// ------------------------------------------------------------------- geometry
+
+fn dpi_scale(hwnd: HWND) -> f64 {
+    let dpi = unsafe { GetDpiForWindow(hwnd) };
+    if dpi == 0 {
+        1.0
+    } else {
+        dpi as f64 / 96.0
+    }
+}
+
+fn window_rect(hwnd: HWND) -> UiaRect {
+    let mut r = RECT::default();
+    unsafe {
+        let _ = GetWindowRect(hwnd, &mut r);
+    }
+    UiaRect {
+        left: r.left as f64,
+        top: r.top as f64,
+        width: (r.right - r.left) as f64,
+        height: (r.bottom - r.top) as f64,
+    }
+}
+
+fn window_origin(hwnd: HWND) -> (f64, f64) {
+    let mut r = RECT::default();
+    unsafe {
+        let _ = GetWindowRect(hwnd, &mut r);
+    }
+    (r.left as f64, r.top as f64)
+}
+
+// ------------------------------------------------------------------- act names
+
+/// Human name for the chrome actions a screen reader can reach.
+pub fn act_name(act: Act) -> Option<String> {
+    Some(
+        match act {
+            Act::Tab(i) => return Some(format!("Note tab {}", i + 1)),
+            Act::TabClose(i) => return Some(format!("Close note tab {}", i + 1)),
+            Act::TabNew => "New note",
+            Act::Bold => "Bold",
+            Act::Italic => "Italic",
+            Act::Underline => "Underline",
+            Act::Strike => "Strikethrough",
+            Act::FontPicker => "Font",
+            Act::FontSizeDec => "Smaller text",
+            Act::FontSizeInc => "Larger text",
+            Act::FontSizeField => "Text size",
+            Act::LineHeight => "Line spacing",
+            Act::TextColor => "Text colour",
+            Act::HighlightColor => "Highlight colour",
+            Act::Bullet => "Bulleted list",
+            Act::Number => "Numbered list",
+            Act::Task => "Checklist",
+            Act::IndentInc => "Increase indent",
+            Act::IndentDec => "Decrease indent",
+            Act::ThemeToggle => "Toggle theme",
+            Act::Search => "Find",
+            Act::Print => "Print",
+            Act::Save => "Save",
+            Act::SaveAsDialog => "Save as",
+            Act::Export => "Share and export",
+            Act::Copy => "Copy",
+            Act::Delete => "Delete note",
+            Act::Undo => "Undo",
+            Act::Redo => "Redo",
+            _ => return None,
+        }
+        .to_string(),
+    )
+}
