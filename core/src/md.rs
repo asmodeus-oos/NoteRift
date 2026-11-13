@@ -156,4 +156,69 @@ pub fn to_markdown(doc: &Doc) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate:
+    use crate::doc::{Fmt, Pos};
+
+    #[test]
+    fn exports_structure_and_emphasis() {
+        let mut d = Doc::new("Segoe UI", 15.0);
+        d.insert_text(Pos::new(0, 0), "Shopping\nMilk\nEggs\nOne\nTwo\nFix CI");
+        d.paras[1].block.list = ListKind::Task;
+        d.paras[2].block.list = ListKind::Task;
+        d.paras[2].block.checked = true;
+        d.paras[3].block.list = ListKind::Number;
+        d.paras[4].block.list = ListKind::Number;
+        d.paras[5].block.list = ListKind::Task;
+        d.paras[1].block.indent = 1;
+        d.paras[2].block.indent = 1;
+        d.apply_fmt(Pos::new(0, 0), Pos::new(0, 8), &mut |f| {
+            f.bold = true;
+            f.highlight = Some(crate::Rgba::rgb(232, 184, 75));
+        });
+        d.apply_fmt(Pos::new(0, 9), Pos::new(0, 14), &mut |f| f.strike = true);
+
+        let md = to_markdown(&d);
+        let expected = "**Shopping**\n\n  - [ ] Milk\n  - [x] Eggs\n1. One\n2. Two\n- [ ] Fix CI\n";
+        assert_eq!(md, expected);
+        assert!(!md.contains("E8B84B"));
+    }
+
+    #[test]
+    fn escapes_markdown_metacharacters() {
+        let mut d = Doc::new("Segoe UI", 15.0);
+        d.insert_text(Pos::new(0, 0), "a*b_c[d]");
+        let md = to_markdown(&d);
+        assert_eq!(md, "a\\*b\\_c\\[d\\]\n");
+    }
+
+    #[test]
+    fn protects_leading_list_markers() {
+        let mut d = Doc::new("Segoe UI", 15.0);
+        d.insert_text(Pos::new(0, 0), "- not a list\n1. not a step\nwell-being stays");
+        assert_eq!(
+            to_markdown(&d),
+            "\\- not a list\n\n1\\. not a step\n\nwell-being stays\n"
+        );
+    }
+
+    #[test]
+    fn nested_ordered_lists_restart_per_depth() {
+        let mut d = Doc::new("Segoe UI", 15.0);
+        d.insert_text(Pos::new(0, 0), "a\nb\nc");
+        for i in 0..3 {
+            d.paras[i].block.list = ListKind::Number;
+        }
+        d.paras[1].block.indent = 1;
+        assert_eq!(to_markdown(&d), "1. a\n  1. b\n2. c\n");
+    }
+
+    #[test]
+    fn indent_nests() {
+        let mut d = Doc::new("Segoe UI", 15.0);
+        d.insert_text(Pos::new(0, 0), "a\nb");
+        d.paras[0].block.list = ListKind::Bullet;
+        d.paras[1].block.list = ListKind::Bullet;
+        d.paras[1].block.indent = 2;
+        assert_eq!(to_markdown(&d), "- a\n    - b\n");
+        let _ = Fmt::default();
+    }
+}
