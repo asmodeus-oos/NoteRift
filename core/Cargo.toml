@@ -1,4 +1,7 @@
 [package]
 name = "nrcore"
 version = "1.0.0"
-edi
+edition = "2021"
+
+[dependencies]
+serde = { version 
