@@ -1075,4 +1075,1062 @@ impl App {
             let i = self.active;
             let max = (self.tabs[i].view.content_h - self.view_h).max(0.0);
             self.tabs[i].target_scroll = frac * max;
-            self.ta
+            self.tabs[i].scroll = frac * max;
+            self.scrollbar_drag = true;
+            return;
+        }
+        let Some(h) = self.hit(x, y) else {
+            return;
+        };
+        match h.act {
+            Act::None => {
+                if h.cursor == Cursor::IBeam {
+                    self.editor_click(x, y, shift, now);
+                }
+            }
+            Act::Dismiss => {
+                self.popup = None;
+                self.hover = Act::None;
+            }
+            act => {
+                self.pressed = Some(act);
+                self.activate(act, x, y);
+            }
+        }
+    }
+
+    pub fn mouse_up(&mut self) {
+        self.dragging = false;
+        self.scrollbar_drag = false;
+        self.pressed = None;
+    }
+
+    pub fn right_down(&mut self, x: f32, y: f32) {
+        self.mouse = (x, y);
+        let i = self.active;
+        let pos = {
+            let t = &self.tabs[i];
+            pos_from_point(&t.view, &t.doc, x, y + t.scroll)
+        };
+        let t = &mut self.tabs[i];
+        if pos < t.sel.start() || pos > t.sel.end() {
+            t.sel = Sel::collapsed(t.doc.clamp_pos(pos));
+        }
+        t.flash = self.now;
+        self.popup = Some(Popup::Context {
+            at: (x, y),
+            sub: false,
+            sel: 0,
+        });
+    }
+
+    pub fn mouse_move(&mut self, x: f32, y: f32) {
+        self.mouse = (x, y);
+        self.hover = self.hit(x, y).map(|h| h.act).unwrap_or(Act::None);
+        let i = self.active;
+        let mut hover_task = None;
+        for h in self.hits.iter().rev() {
+            if let Act::TaskToggle(pi) = h.act {
+                if h.rect.contains(x, y) {
+                    hover_task = Some(pi);
+                }
+                break;
+            }
+        }
+        self.tabs[i].hover_task = hover_task;
+        if self.scrollbar_drag {
+            let track = self.scroll_area;
+            let frac = ((y - track.y - self.scrollbar_handle.h * 0.5)
+                / (track.h - self.scrollbar_handle.h).max(1.0))
+            .clamp(0.0, 1.0);
+            let max = (self.tabs[i].view.content_h - self.view_h).max(0.0);
+            self.tabs[i].target_scroll = frac * max;
+            self.tabs[i].scroll = frac * max;
+        }
+        if self.dragging {
+            let t = &mut self.tabs[i];
+            let pos = pos_from_point(&t.view, &t.doc, x, y + t.scroll);
+            match self.drag_mode {
+                3 => {
+                    let pi = pos.para.min(t.doc.paras.len() - 1);
+                    if pos < t.sel.anchor {
+                        t.sel.caret = Pos::new(pi, 0);
+                    } else {
+                        t.sel.caret = Pos::new(pi, t.doc.paras[pi].text.len());
+                    }
+                }
+                2 => {
+                    let (a, b) = t.doc.word_range_at(pos);
+                    t.sel.caret = if pos < t.sel.anchor { a } else { b };
+                }
+                _ => {
+                    t.sel.caret = t.doc.clamp_pos(pos);
+                }
+            }
+            t.flash = self.now;
+        }
+    }
+
+    fn editor_click(&mut self, x: f32, y: f32, shift: bool, now: f64) {
+        let i = self.active;
+        let pos = {
+            let t = &self.tabs[i];
+            pos_from_point(&t.view, &t.doc, x, y + t.scroll)
+        };
+        let last = self.tabs[i].click;
+        let count = if now - last.0 < 0.5 && (x - last.1).abs() < 5.0 && (y - last.2).abs() < 5.0
+        {
+            (last.3 % 3) + 1
+        } else {
+            1
+        };
+        let t = &mut self.tabs[i];
+        t.find.focus = None;
+        t.click = (now, x, y, count);
+        t.flash = now;
+        t.typing_since = 0.0;
+        t.pending = None;
+        match count {
+            2 => {
+                let (a, b) = t.doc.word_range_at(pos);
+                t.sel = Sel { anchor: a, caret: b };
+                self.drag_mode = 2;
+            }
+            3 => {
+                let pi = pos.para.min(t.doc.paras.len() - 1);
+                let len = t.doc.paras[pi].text.len();
+                t.sel = Sel {
+                    anchor: Pos::new(pi, 0),
+                    caret: Pos::new(pi, len),
+                };
+                self.drag_mode = 3;
+            }
+            _ => {
+                let pos = t.doc.clamp_pos(pos);
+                if shift {
+                    t.sel.caret = pos;
+                } else {
+                    t.sel = Sel::collapsed(pos);
+                }
+                self.drag_mode = 1;
+            }
+        }
+        self.dragging = true;
+    }
+
+    pub fn wheel(&mut self, x: f32, y: f32, delta: f32) {
+        if let Some(Popup::Font { scroll, .. }) = &mut self.popup {
+            *scroll = (*scroll - delta * 0.55).max(0.0);
+            return;
+        }
+        if !self.canvas_rect.contains(x, y) {
+            return;
+        }
+        let i = self.active;
+        let t = &mut self.tabs[i];
+        let max = (t.view.content_h - self.view_h).max(0.0);
+        t.target_scroll = (t.target_scroll - delta * 70.0).clamp(0.0, max);
+    }
+
+    // ------------------------------------------------------------------ find
+
+    pub fn refresh_find(&mut self) {
+        let i = self.active;
+        let t = &mut self.tabs[i];
+        t.find.matches.clear();
+        // Edits call this unconditionally, but a closed find bar has no visible
+        // results: scanning a large note on every keystroke would be pure waste.
+        if !t.find.open {
+            t.find.current = 0;
+            return;
+        }
+        let q = t.find.query.value.clone();
+        if !q.is_empty() {
+            for (pi, p) in t.doc.paras.iter().enumerate() {
+                let s = p.str();
+                for (a, b) in find_in(&s, &q) {
+                    t.find.matches.push((Pos::new(pi, a), Pos::new(pi, b)));
+                }
+            }
+        }
+        if t.find.current >= t.find.matches.len() {
+            t.find.current = 0;
+        }
+    }
+
+    /// Move the selection to the current match so the result the user is
+    /// looking at is both highlighted distinctly and scrolled into view.
+    pub fn reveal_find_match(&mut self) {
+        let i = self.active;
+        let t = &mut self.tabs[i];
+        let Some((a, b)) = t.find.matches.get(t.find.current).copied() else {
+            return;
+        };
+        if t.sel.anchor == a && t.sel.caret == b {
+            return;
+        }
+        t.sel = Sel { anchor: a, caret: b };
+        t.follow_caret = true;
+        t.flash = self.now;
+    }
+
+    pub fn find_jump(&mut self, dir: i32) {
+        let i = self.active;
+        let t = &mut self.tabs[i];
+        if t.find.matches.is_empty() {
+            return;
+        }
+        let n = t.find.matches.len();
+        t.find.current = if dir >= 0 {
+            (t.find.current + 1) % n
+        } else {
+            (t.find.current + n - 1) % n
+        };
+        let (a, b) = t.find.matches[t.find.current];
+        t.sel = Sel { anchor: a, caret: b };
+        t.follow_caret = true;
+        t.flash = self.now;
+    }
+
+    pub fn replace_one(&mut self) {
+        let i = self.active;
+        let pair = self.tabs[i].find.matches.get(self.tabs[i].find.current).copied();
+        let Some((a, b)) = pair else {
+            return;
+        };
+        let rep = self.tabs[i].find.replace.value.clone();
+        self.begin_edit(EditKind::Other, self.now);
+        {
+            let t = &mut self.tabs[i];
+            let fmt = t.doc.typing_fmt(a);
+            t.doc.delete_range(a, b);
+            let pos = t.doc.insert_typed(a, &rep, &fmt);
+            t.sel = Sel::collapsed(pos);
+        }
+        self.mark_edit(self.now);
+        self.refresh_find();
+    }
+
+    pub fn replace_all(&mut self) {
+        let i = self.active;
+        let matches = self.tabs[i].find.matches.clone();
+        if matches.is_empty() {
+            return;
+        }
+        let rep = self.tabs[i].find.replace.value.clone();
+        self.begin_edit(EditKind::Other, self.now);
+        {
+            let t = &mut self.tabs[i];
+            for (a, b) in matches.iter().rev() {
+                let fmt = t.doc.typing_fmt(*a);
+                t.doc.delete_range(*a, *b);
+                t.doc.insert_typed(*a, &rep, &fmt);
+            }
+            t.sel = Sel::collapsed(Pos::new(0, 0));
+        }
+        self.mark_edit(self.now);
+        self.refresh_find();
+        self.toast(format!("Replaced {} matches", matches.len()), self.now);
+    }
+
+    // -------------------------------------------------------------- clipboard
+
+    pub fn copy_plain(&mut self) {
+        let i = self.active;
+        let t = &self.tabs[i];
+        let collapsed = t.sel.is_collapsed();
+        // A bare Ctrl+C is a line copy, not "dump the whole note": the old
+        // fallback silently put megabytes on the clipboard.
+        let s = if collapsed {
+            let pi = t.sel.caret.para.min(t.doc.paras.len().saturating_sub(1));
+            t.doc.paras.get(pi).map(|p| p.str()).unwrap_or_default()
+        } else {
+            t.doc.selection_text(t.sel)
+        };
+        if s.is_empty() {
+            self.toast("Nothing to copy", self.now);
+            return;
+        }
+        win::clipboard_set(self.hwnd, &s);
+        if collapsed {
+            self.toast("Copied line", self.now);
+        } else {
+            self.toast(format!("Copied {} characters", s.chars().count()), self.now);
+        }
+    }
+
+    pub fn cut(&mut self) {
+        let i = self.active;
+        if self.tabs[i].sel.is_collapsed() {
+            self.toast("Nothing selected", self.now);
+            return;
+        }
+        self.copy_plain();
+        self.begin_edit(EditKind::Other, self.now);
+        let t = &mut self.tabs[i];
+        let p = t.doc.delete_selection(t.sel);
+        t.sel = Sel::collapsed(p);
+        self.mark_edit(self.now);
+        self.refresh_find();
+    }
+
+    pub fn paste(&mut self, plain: bool) {
+        let _ = plain;
+        if let Some(s) = win::clipboard_get(self.hwnd) {
+            if !s.is_empty() {
+                self.insert_text(&s);
+            }
+        }
+    }
+
+    pub fn select_all(&mut self) {
+        let i = self.active;
+        let t = &mut self.tabs[i];
+        let end = t.doc.end_pos();
+        t.sel = Sel {
+            anchor: Pos::new(0, 0),
+            caret: end,
+        };
+    }
+
+    // -------------------------------------------------------------------- uia
+
+    /// Caret position in DIPs, relative to the client area. Used to place the
+    /// IME composition window and the accessibility caret.
+    pub fn caret_point(&self) -> (f32, f32) {
+        let t = self.tab();
+        let r = caret_rect(&t.view, t.sel.caret, t.scroll);
+        (r.x, r.bottom())
+    }
+
+    fn pos_at_utf16(&self, u: usize) -> Pos {
+        let doc = &self.tab().doc;
+        let mut left = u;
+        for (pi, p) in doc.paras.iter().enumerate() {
+            let text = p.text.to_string();
+            let mut units = 0usize;
+            let mut bytes = 0usize;
+            for ch in text.chars() {
+                if units >= left {
+                    return Pos::new(pi, bytes);
+                }
+                units += ch.len_utf16();
+                bytes += ch.len_utf8();
+            }
+            if left <= units {
+                return Pos::new(pi, bytes);
+            }
+            left -= units + 1; // the paragraph break
+        }
+        doc.end_pos()
+    }
+
+    /// A range selected by a screen reader through `ITextRangeProvider::Select`.
+    pub fn apply_uia_selection(&mut self) {
+        let Some((a, b)) = self.uia.take_selection() else {
+            return;
+        };
+        let anchor = self.pos_at_utf16(a);
+        let caret = self.pos_at_utf16(b);
+        let now = self.now;
+        let t = self.tab_mut();
+        t.sel = Sel { anchor, caret };
+        t.follow_caret = true;
+        t.flash = now;
+    }
+
+    pub fn uia_invoke(&mut self, key: usize) {
+        if let Some(a) = uia::act_from_key(key) {
+            self.activate(a, 0.0, 0.0);
+        }
+    }
+
+    pub fn uia_focus(&mut self, key: usize) {
+        if let Some(a) = uia::act_from_key(key) {
+            self.focus = Focus::Chrome;
+            self.focus_act = Some(a);
+            self.popup = None;
+        }
+    }
+
+    /// Publish a snapshot for the UI Automation provider. Cheap when no client
+    /// is listening; the note text is only walked when something changed.
+    fn uia_sync(&mut self) {
+        use std::hash::{Hash, Hasher};
+        if !unsafe { windows::Win32::UI::Accessibility::UiaClientsAreListening().as_bool() } {
+            return;
+        }
+        let cells = self.focusable_acts();
+        let (caret, sel_start, sel_end, version, title, focused) = {
+            let t = self.tab();
+            (
+                self.utf16_of(t.sel.caret),
+                self.utf16_of(t.sel.start()),
+                self.utf16_of(t.sel.end()),
+                t.doc.version,
+                t.title(),
+                self.focus == Focus::Editor,
+            )
+        };
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        (version, caret, sel_start, sel_end, &title, self.active, focused, cells.len()).hash(&mut hasher);
+        let rev = hasher.finish();
+
+        let mut buttons = Vec::new();
+        let mut focus_button = None;
+        for a in cells {
+            let Some(name) = uia::act_name(a) else { continue };
+            let Some(r) = self.hit_act(a) else { continue };
+            if self.focus_act == Some(a) && self.focus == Focus::Chrome {
+                focus_button = Some(buttons.len());
+            }
+            buttons.push(uia::ButtonSnap {
+                name,
+                key: uia::act_key(a),
+                rect: (r.x, r.y, r.w, r.h),
+            });
+        }
+        let snap = if self.uia.rev() == rev {
+            None
+        } else {
+            Some(uia::Snap {
+                rev,
+                title: format!("{title} - NoteRift"),
+                text: self.tab().doc.plain_text(),
+                sel: (sel_start, sel_end),
+                buttons,
+                focus_button,
+                text_focused: focused,
+            })
+        };
+        if let Some(s) = snap {
+            self.uia.set(s);
+        }
+    }
+
+    fn utf16_of(&self, pos: Pos) -> usize {
+        let doc = &self.tab().doc;
+        let mut n = 0usize;
+        for (pi, p) in doc.paras.iter().enumerate() {
+            if pi >= pos.para {
+                break;
+            }
+            n += p.text.to_string().encode_utf16().count() + 1;
+        }
+        if let Some(p) = doc.paras.get(pos.para) {
+            let text = p.text.to_string();
+            let end = pos.off.min(text.len());
+            n += text.get(..end).map(|s| s.encode_utf16().count()).unwrap_or(0);
+        }
+        n
+    }
+
+    // ------------------------------------------------------------------ files
+
+    pub fn new_tab(&mut self) {
+        let font = self.tab().doc.default_font.clone();
+        let mut d = Doc::new(&font, 15.5);
+        let now = nrcore::now_unix();
+        d.created_at = now;
+        d.updated_at = now;
+        let t = Tab::new(d);
+        self.tabs.push(t);
+        self.active = self.tabs.len() - 1;
+        self.popup = None;
+    }
+
+    pub fn open_note(&mut self) {
+        let Some(path) = win::open_dialog(self.hwnd, "Open note") else {
+            return;
+        };
+        self.open_path(path);
+    }
+
+    /// Open any supported file: `.noterift`/`.micanote` as the lossless JSON
+    /// document, everything else (`*.md`, `*.txt`, …) as plain text. Also the
+    /// entry point for files handed over by the shell (file associations).
+    pub fn open_path(&mut self, path: PathBuf) {
+        if let Some(i) = self.tabs.iter().position(|t| t.path == path) {
+            self.active = i;
+            return;
+        }
+        let size = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+        if size > nrcore::json::MAX_FILE_BYTES as u64 {
+            self.toast("That file is too large to open", self.now);
+            return;
+        }
+        let text = match std::fs::read_to_string(&path) {
+            Ok(t) => t,
+            Err(e) => {
+                self.toast(format!("Could not open file: {e}"), self.now);
+                return;
+            }
+        };
+        let ext = file_ext(&path);
+        let res = if ext == nrcore::FILE_EXT || ext == nrcore::LEGACY_FILE_EXT || ext == "json" {
+            Doc::from_json(&text)
+        } else {
+            Ok(doc_from_text(&self.tab().doc.default_font, &text))
+        };
+        match res {
+            Ok(doc) => {
+                let mut t = Tab::new(doc);
+                t.text_mode = ext != nrcore::FILE_EXT
+                    && ext != nrcore::LEGACY_FILE_EXT
+                    && ext != "json";
+                t.path = path;
+                t.dirty = false;
+                self.tabs.push(t);
+                self.active = self.tabs.len() - 1;
+            }
+            Err(e) => self.toast(format!("Could not open note: {e}"), self.now),
+        }
+    }
+
+    pub fn close_tab(&mut self, i: usize) {
+        if i >= self.tabs.len() {
+            return;
+        }
+        if let Err(e) = self.flush_tab(i) {
+            self.toast(format!("Could not save before closing: {e}"), self.now);
+            return;
+        }
+        self.tabs.remove(i);
+        if self.tabs.is_empty() {
+            let font = "Segoe UI Variable Text".to_string();
+            self.tabs.push(Tab::new(Doc::new(&font, 15.5)));
+        }
+        if self.active > i || self.active >= self.tabs.len() {
+            self.active = self.active.saturating_sub(1);
+        }
+        self.active = self.active.min(self.tabs.len() - 1);
+        self.popup = None;
+    }
+
+    pub fn delete_note(&mut self) {
+        let i = self.active;
+        if i >= self.tabs.len() {
+            return;
+        }
+        if self.tabs[i].dirty {
+            self.popup = None;
+            self.toast("Save your changes before deleting this note", self.now);
+            return;
+        }
+        let path = self.tabs[i].path.clone();
+        if !path.as_os_str().is_empty() {
+            // Recoverable deletion: the file goes to the Recycle Bin, and a
+            // failed shell operation must not be reported as success.
+            if let Err(e) = win::recycle_file(&path) {
+                self.popup = None;
+                self.toast(format!("Could not delete note: {e}"), self.now);
+                return;
+            }
+        }
+        self.discard_recovery(i);
+        self.tabs.remove(i);
+        if self.tabs.is_empty() {
+            let font = "Segoe UI Variable Text".to_string();
+            self.tabs.push(Tab::new(Doc::new(&font, 15.5)));
+        }
+        self.active = self.active.min(self.tabs.len() - 1);
+        self.popup = None;
+        self.toast("Note deleted", self.now);
+    }
+
+    /// Save in place. A note that has never been saved goes through Save As, so
+    /// the first save always lets the user pick the folder.
+    pub fn save_tab(&mut self, i: usize, quiet: bool) -> Result<(), String> {
+        if i >= self.tabs.len() {
+            return Ok(());
+        }
+        if self.tabs[i].path.as_os_str().is_empty() {
+            // A quiet save (autosave, tab close) must never open a dialog: the
+            // note has no location yet, so it waits for an explicit Save.
+            if quiet {
+                return Ok(());
+            }
+            return self.save_as(i);
+        }
+        let path = self.tabs[i].path.clone();
+        // The file name decides the format: `.md` writes CommonMark, `.txt`
+        // writes plain text, everything else the lossless JSON document. A note
+        // opened from a text file is written back verbatim.
+        let bytes = save_bytes(&path, &self.tabs[i].doc, self.tabs[i].text_mode);
+        write_atomic(&path, &bytes)?;
+        let t = &mut self.tabs[i];
+        t.path = path.clone();
+        t.dirty = false;
+        if !quiet {
+            let name = path
+                .file_name()
+                .map(|s| s.to_string_lossy().to_string())
+                .unwrap_or_default();
+            self.toast(format!("Saved {name}"), self.now);
+        }
+        self.discard_recovery(i);
+        Ok(())
+    }
+
+    /// Ask for a location, then remember it: later saves overwrite the file.
+    pub fn save_as(&mut self, i: usize) -> Result<(), String> {
+        if i >= self.tabs.len() {
+            return Ok(());
+        }
+        let ext = {
+            let e = file_ext(&self.tabs[i].path);
+            if e.is_empty() {
+                nrcore::FILE_EXT.to_string()
+            } else {
+                e
+            }
+        };
+        let suggested = format!(
+            "{}.{}",
+            sanitize_name(&self.tabs[i].doc.title),
+            ext
+        );
+        let filters = [
+            ("NoteRift note", nrcore::FILE_EXT),
+            ("Markdown", "md"),
+            ("Plain text", "txt"),
+        ];
+        let Some(path) = win::save_dialog_filters(self.hwnd, "Save note", &suggested, &filters)
+        else {
+            return Ok(());
+        };
+        let text_mode = self.tabs[i].text_mode
+            && matches!(file_ext(&path).as_str(), "md" | "markdown" | "txt" | "text" | "log");
+        let bytes = save_bytes(&path, &self.tabs[i].doc, text_mode);
+        // Only remember the location once the write actually succeeded.
+        write_atomic(&path, &bytes)?;
+        let t = &mut self.tabs[i];
+        t.path = path.clone();
+        t.dirty = false;
+        let name = path
+            .file_name()
+            .map(|s| s.to_string_lossy().to_string())
+            .unwrap_or_default();
+        self.toast(format!("Saved {name}"), self.now);
+        self.discard_recovery(i);
+        Ok(())
+    }
+
+    pub fn export(&mut self, kind: usize) {
+        let i = self.active;
+        let base = sanitize_name(&self.tabs[i].doc.title);
+        let doc = self.tabs[i].doc.clone();
+        let (ext, label) = match kind {
+            0 => ("pdf", "PDF document"),
+            1 => ("md", "Markdown"),
+            2 => ("txt", "Plain text"),
+            _ => ("json", "JSON note"),
+        };
+        let Some(path) = win::save_dialog(
+            self.hwnd,
+            "Save a copy",
+            &format!("{base}.{ext}"),
+            label,
+        ) else {
+            self.popup = None;
+            return;
+        };
+        let mut note = String::new();
+        let bytes: Result<Vec<u8>, String> = match kind {
+            0 => nrcore::pdf::export_pdf_report(&doc)
+                .map(|(b, substituted)| {
+                    if !substituted.is_empty() {
+                        note = format!(" \u{00B7} font substituted: {}", substituted.join(", "));
+                    }
+                    b
+                })
+                .map_err(|e| format!("PDF failed: {e}")),
+            1 => Ok(nrcore::md::to_markdown(&doc).into_bytes()),
+            2 => Ok(doc.plain_text().into_bytes()),
+            _ => Ok(doc.to_json().into_bytes()),
+        };
+        let msg = match bytes.and_then(|b| write_atomic(&path, &b)) {
+            Ok(_) => format!(
+                "Exported {}{note}",
+                path.file_name().unwrap_or_default().to_string_lossy()
+            ),
+            Err(e) => format!("Export failed: {e}"),
+        };
+        self.toast(msg, self.now);
+        self.popup = None;
+    }
+
+    pub fn print_now(&mut self) {
+        let (printer, copies, current_only) = match &self.popup {
+            Some(Popup::Print(st)) => (st.printer().to_string(), st.copies.max(1), st.current_only),
+            _ => (String::new(), 1, false),
+        };
+        let i = self.active;
+        let base = sanitize_name(&self.tabs[i].doc.title);
+        let path = self.notes_dir.join(format!("{base}.print.pdf"));
+        let _ = std::fs::create_dir_all(&self.notes_dir);
+        let mut msg = String::new();
+        let mut font_note = String::new();
+        let doc = if current_only {
+            // Only the paragraph under the caret, as a one-paragraph document.
+            let mut one = self.tabs[i].doc.clone();
+            if !one.paras.is_empty() {
+                let pi = self.tabs[i].sel.caret.para.min(one.paras.len() - 1);
+                one.paras = vec![one.paras[pi].clone()];
+            }
+            one
+        } else {
+            self.tabs[i].doc.clone()
+        };
+        match nrcore::pdf::export_pdf_report(&doc) {
+            Ok((bytes, substituted)) => {
+                if !substituted.is_empty() {
+                    font_note = format!(" \u{00B7} font substituted: {}", substituted.join(", "));
+                }
+                match write_atomic(&path, &bytes) {
+                    Ok(_) => {
+                        if printer.is_empty() {
+                            win::shell_print(&path);
+                        } else {
+                            for _ in 0..copies {
+                                win::print_to(&path, &printer);
+                            }
+                        }
+                        msg = if copies > 1 && !printer.is_empty() {
+                            format!("{copies} copies \u{2192} {printer}")
+                        } else if printer.is_empty() {
+                            "Sent to printer".to_string()
+                        } else {
+                            format!("Sent to {printer}")
+                        };
+                    }
+                    Err(e) => msg = format!("Print failed: {e}"),
+                }
+            }
+            Err(e) => msg = format!("PDF failed: {e}"),
+        }
+        if !font_note.is_empty() && !msg.starts_with("Print failed") && !msg.starts_with("PDF failed") {
+            msg.push_str(&font_note);
+        }
+        self.popup = None;
+        self.toast(msg, self.now);
+    }
+
+    // ------------------------------------------------------------------- undo
+
+    pub fn undo(&mut self) {
+        let i = self.active;
+        let t = &mut self.tabs[i];
+        if let Some((doc, sel, _)) = t.undo.pop() {
+            push_snapshot(&mut t.redo, t.doc.clone(), t.sel);
+            t.doc = doc;
+            t.sel = sel;
+            t.dirty = true;
+            t.follow_caret = true;
+            t.typing_since = 0.0;
+            t.pending = None;
+            t.flash = self.now;
+        }
+        // Find matches are byte offsets into the old document; without this the
+        // next Replace All would rewrite text at positions that no longer exist.
+        self.refresh_find();
+    }
+
+    pub fn redo(&mut self) {
+        let i = self.active;
+        let t = &mut self.tabs[i];
+        if let Some((doc, sel, _)) = t.redo.pop() {
+            push_snapshot(&mut t.undo, t.doc.clone(), t.sel);
+            t.doc = doc;
+            t.sel = sel;
+            t.dirty = true;
+            t.follow_caret = true;
+            t.typing_since = 0.0;
+            t.pending = None;
+            t.flash = self.now;
+        }
+        self.refresh_find();
+    }
+
+    // ---------------------------------------------------------------- editing
+
+    pub fn insert_text(&mut self, s: &str) {
+        if s.is_empty() {
+            return;
+        }
+        self.begin_edit(EditKind::Type, self.now);
+        let i = self.active;
+        let t = &mut self.tabs[i];
+        let mut at = t.sel.caret;
+        if !t.sel.is_collapsed() {
+            at = t.doc.delete_range(t.sel.start(), t.sel.end());
+        }
+        let fmt = t
+            .pending
+            .clone()
+            .unwrap_or_else(|| t.doc.typing_fmt(at));
+        eprintln!("INSERT {s:?} fmt_size={:?} pending={:?}", fmt.size, t.pending.as_ref().map(|f| f.size));
+        let pos = t.doc.insert_typed(at, s, &fmt);
+        t.sel = Sel::collapsed(pos);
+        self.mark_edit(self.now);
+        self.refresh_find();
+    }
+
+    pub fn backspace(&mut self) {
+        let i = self.active;
+        let t = &mut self.tabs[i];
+        if !t.sel.is_collapsed() {
+            self.begin_edit(EditKind::Type, self.now);
+            let t = &mut self.tabs[i];
+            let p = t.doc.delete_selection(t.sel);
+            t.sel = Sel::collapsed(p);
+        } else {
+            if t.sel.caret == Pos::new(0, 0) {
+                return;
+            }
+            self.begin_edit(EditKind::Type, self.now);
+            let t = &mut self.tabs[i];
+            let prev = t.doc.prev_char(t.sel.caret);
+            t.doc.delete_range(prev, t.sel.caret);
+            t.sel = Sel::collapsed(prev);
+        }
+        self.mark_edit(self.now);
+        self.refresh_find();
+    }
+
+    pub fn delete_forward(&mut self) {
+        let i = self.active;
+        let t = &mut self.tabs[i];
+        if !t.sel.is_collapsed() {
+            self.begin_edit(EditKind::Type, self.now);
+            let t = &mut self.tabs[i];
+            let p = t.doc.delete_selection(t.sel);
+            t.sel = Sel::collapsed(p);
+        } else {
+            let next = t.doc.next_char(t.sel.caret);
+            if next == t.sel.caret {
+                return;
+            }
+            self.begin_edit(EditKind::Type, self.now);
+            let t = &mut self.tabs[i];
+            t.doc.delete_range(t.sel.caret, next);
+        }
+        self.mark_edit(self.now);
+        self.refresh_find();
+    }
+
+    pub fn set_caret(&mut self, p: Pos, extend: bool) {
+        let i = self.active;
+        let t = &mut self.tabs[i];
+        let p = t.doc.clamp_pos(p);
+        if extend {
+            t.sel.caret = p;
+        } else {
+            t.sel = Sel::collapsed(p);
+            t.pending = None;
+        }
+        t.typing_since = 0.0;
+        t.flash = self.now;
+        t.follow_caret = true;
+    }
+}
+
+// -------------------------------------------------------------------- actions
+
+impl App {
+    pub fn eff_fmt(&self) -> Fmt {
+        let t = self.tab();
+        // `pending` describes what the next typed character will look like, so
+        // it only applies to a collapsed caret. With a selection, the toolbar
+        // must report the formatting that is actually in the document.
+        if t.sel.is_collapsed() {
+            if let Some(p) = &t.pending {
+                return p.clone();
+            }
+            t.doc.fmt_at(t.sel.caret)
+        } else {
+            t.doc.fmt_at(t.sel.start())
+        }
+    }
+
+    /// Point size shown in the toolbar and used as the base for +/- steps.
+    ///
+    /// For a selection this is the size of its *first* character. Reading the
+    /// caret instead is wrong: the caret sits at the selection end, which
+    /// belongs to the following run, so a second click would step from the
+    /// neighbouring text and appear to do nothing.
+    pub fn size_here(&self) -> f32 {
+        let t = self.tab();
+        edit_size(&t.doc, t.sel, t.pending.as_ref())
+    }
+
+    /// On / Off / Mixed for a formatting flag over the current selection, so
+    /// the toolbar can show an indeterminate state instead of the caret's.
+    pub fn flag_state(&self, get: fn(&Fmt) -> bool) -> FlagState {
+        let t = self.tab();
+        if t.sel.is_collapsed() {
+            return if get(&self.eff_fmt()) {
+                FlagState::On
+            } else {
+                FlagState::Off
+            };
+        }
+        let (a, b) = (t.sel.start(), t.sel.end());
+        if t.doc.range_all(a, b, get) {
+            FlagState::On
+        } else if t.doc.range_has(a, b, get) {
+            FlagState::Mixed
+        } else {
+            FlagState::Off
+        }
+    }
+
+    pub fn toggle_flag(&mut self, get: fn(&Fmt) -> bool, set: fn(&mut Fmt, bool)) {
+        let t = self.tab();
+        let on = if t.sel.is_collapsed() {
+            get(&t
+                .pending
+                .clone()
+                .unwrap_or_else(|| t.doc.fmt_at(t.sel.caret)))
+        } else {
+            t.doc.range_all(t.sel.start(), t.sel.end(), get)
+        };
+        if self.tabs[self.active].sel.is_collapsed() {
+            let i = self.active;
+            let t = &mut self.tabs[i];
+            let mut f = t
+                .pending
+                .clone()
+                .unwrap_or_else(|| t.doc.fmt_at(t.sel.caret));
+            set(&mut f, !on);
+            t.pending = Some(f);
+            t.flash = self.now;
+        } else {
+            self.begin_edit(EditKind::Format, self.now);
+            let i = self.active;
+            let t = &mut self.tabs[i];
+            let (a, b) = (t.sel.start(), t.sel.end());
+            t.doc.apply_fmt(a, b, &mut |f| set(f, !on));
+            self.mark_edit(self.now);
+        }
+    }
+
+    fn set_font(&mut self, fam: &str) {
+        let i = self.active;
+        if self.tabs[i].sel.is_collapsed() {
+            let t = &mut self.tabs[i];
+            let mut f = t
+                .pending
+                .clone()
+                .unwrap_or_else(|| t.doc.fmt_at(t.sel.caret));
+            f.font = Some(fam.to_string());
+            t.pending = Some(f);
+            t.flash = self.now;
+        } else {
+            self.begin_edit(EditKind::Format, self.now);
+            let t = &mut self.tabs[i];
+            let (a, b) = (t.sel.start(), t.sel.end());
+            t.doc.set_all_font(a, b, Some(fam.to_string()), None);
+            self.mark_edit(self.now);
+        }
+        self.popup = None;
+    }
+
+    /// Step the point size by one, clamped to the range the UI advertises.
+    fn nudge_size(&mut self, delta: f32) {
+        let size = (self.size_here() + delta).clamp(7.0, 108.0);
+        self.apply_size(size);
+    }
+
+    /// Put the size box in typing mode, seeded with the size at the caret. The
+    /// seed is replaced by the first typed digit, as if it were selected.
+    fn begin_size_edit(&mut self) {
+        if self.size_edit.is_some() {
+            return;
+        }
+        let size = self.size_here();
+        let mut tf = TextField::new("7\u{2013}108");
+        tf.set(&fmt_pt(size));
+        tf.replace_on_type = true;
+        self.size_edit = Some(tf);
+        self.popup = None;
+        self.focus = Focus::Chrome;
+        self.focus_act = Some(Act::FontSizeField);
+    }
+
+    /// Close the size box, applying whatever was typed. Bad input restores the
+    /// value that was there before instead of leaving a stray number behind.
+    fn commit_size_edit(&mut self) {
+        let Some(tf) = self.size_edit.take() else {
+            return;
+        };
+        // The caret belongs back in the note once the size is in.
+        self.focus = Focus::Editor;
+        self.focus_act = None;
+        let cleaned = tf
+            .value
+            .trim()
+            .trim_end_matches(['p', 't', 'P', 'T'])
+            .trim();
+        match cleaned.parse::<f32>() {
+            Ok(size) if (7.0..=108.0).contains(&size) => self.apply_size(size),
+            _ => self.toast("Enter a size between 7 and 108 pt", self.now),
+        }
+    }
+
+    /// Keys that belong to the open size box while it has the keyboard.
+    fn size_key(&mut self, vk: u32, shift: bool) {
+        match vk {
+            VK_ESCAPE => {
+                self.size_edit = None;
+                self.focus = Focus::Editor;
+                self.focus_act = None;
+            }
+            VK_RETURN => self.commit_size_edit(),
+            VK_TAB => {
+                self.commit_size_edit();
+                self.chrome_key(vk, shift);
+            }
+            VK_BACK => {
+                if let Some(tf) = &mut self.size_edit {
+                    tf.replace_on_type = false;
+                    tf.backspace();
+                }
+            }
+            VK_DELETE => {
+                if let Some(tf) = &mut self.size_edit {
+                    tf.replace_on_type = false;
+                    tf.delete();
+                }
+            }
+            VK_LEFT => {
+                if let Some(tf) = &mut self.size_edit {
+                    tf.replace_on_type = false;
+                    tf.left();
+                }
+            }
+            VK_RIGHT => {
+                if let Some(tf) = &mut self.size_edit {
+                    tf.replace_on_type = false;
+                    tf.right();
+                }
+            }
+            // Up and down step a point at a time, as the arrow buttons do, and
+            // leave the box open for more typing.
+            VK_UP | VK_DOWN => {
+                let delta = if vk == VK_UP { 1.0 } else { -1.0 };
+                let size = (self.size_here() + delta).clamp(7.0, 108.0);
+                self.apply_size(size);
+                let mut tf = TextField::new("7\u{2013}108");
+                tf.set(&fmt_pt(size));
+                self.size_edit = Some(tf);
+            }
+            _ => {}
+        }
+    }
+
+    /// Digits typed into the size box. `pt` is accepted, so typing "18pt" or
+    /// "18p" works the same as "18".
+    fn size_char(&mut self, c: char) {
+        if !(c.is_ascii_digit() || c == '.') {
+     
