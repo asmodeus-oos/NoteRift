@@ -275,4 +275,157 @@ pub fn fill_polygon(g: &mut Gfx, pts: &[(f32, f32)], color: Rgba) {
         sink.BeginFigure(
             D2D_POINT_2F {
                 x: pts[0].0,
-            
+                y: pts[0].1,
+            },
+            D2D1_FIGURE_BEGIN_FILLED,
+        );
+        for p in &pts[1..] {
+            sink.AddLine(D2D_POINT_2F { x: p.0, y: p.1 });
+        }
+        sink.EndFigure(D2D1_FIGURE_END_CLOSED);
+        let _ = sink.Close();
+        let brush = g.brush(color);
+        let _ = g.ctx.FillGeometry(&geo, &brush, None::<&ID2D1Brush>);
+    }
+}
+
+/// dona.ai-style checkbox: rounded square, animated tick, filled when done.
+pub fn task_box(g: &mut Gfx, r: Rect, checked: bool, progress: f32, accent: Rgba, line: Rgba, on_accent: Rgba) {
+    let p = progress.clamp(0.0, 1.0);
+    let radius = 4.0;
+    if checked || p > 0.0 {
+        let fill = if checked {
+            accent
+        } else {
+            accent.with_alpha((accent.3 as f32 * p) as u8)
+        };
+        g.fill_rrect(r, radius, fill);
+    }
+    if !checked && p < 1.0 {
+        // outline grows from hairline to accent while animating
+        g.stroke_rrect(r.inset(0.5, 0.5), radius, line, 1.2);
+    }
+    if p > 0.0 {
+        let cx = r.x + r.w * 0.5;
+        let cy = r.y + r.h * 0.5;
+        let u = r.w * 0.5;
+        let p1 = (cx - u * 0.52, cy + u * 0.02);
+        let p2 = (cx - u * 0.10, cy + u * 0.42);
+        let p3 = (cx + u * 0.55, cy - u * 0.38);
+        let len1 = dist(p1, p2);
+        let len2 = dist(p2, p3);
+        let total = len1 + len2;
+        let mut remaining = total * p;
+        let col = if checked { on_accent } else { accent };
+        if remaining > 0.0 {
+            let f = (remaining / len1).min(1.0);
+            let mid = (p1.0 + (p2.0 - p1.0) * f, p1.1 + (p2.1 - p1.1) * f);
+            g.line(p1.0, p1.1, mid.0, mid.1, col, 1.7);
+            remaining -= len1;
+            if remaining > 0.0 {
+                let f2 = (remaining / len2).min(1.0);
+                let end = (p2.0 + (p3.0 - p2.0) * f2, p2.1 + (p3.1 - p2.1) * f2);
+                g.line(p2.0, p2.1, end.0, end.1, col, 1.7);
+            }
+        }
+    }
+}
+
+pub fn chevron(g: &mut Gfx, cx: f32, cy: f32, dir: Icon, color: Rgba, size: f32) {
+    icon(
+        g,
+        dir,
+        Rect::new(cx - size * 0.5, cy - size * 0.5, size, size),
+        color,
+    );
+}
+
+/// Small "more" dots used on tab hover affordances.
+pub fn dots(g: &mut Gfx, cx: f32, cy: f32, color: Rgba) {
+    for i in -1..=1 {
+        g.fill_circle(cx + i as f32 * 4.0, cy, 1.2, color);
+    }
+}
+
+/// The NoteRift app mark: a folded page on a dark rounded badge.
+/// Drawn from geometry so it stays crisp at every DPI.
+pub fn logo(g: &mut Gfx, r: Rect) {
+    let s = r.w.min(r.h);
+    let badge = Rect::new(r.x, r.y, s, s);
+    g.fill_rrect(badge, s * 0.26, Rgba::rgb(0x15, 0x16, 0x1A));
+    let paper = Rgba(0xF7, 0xF3, 0xEA, 0xFF);
+    let fold = Rgba(0xF2, 0x8C, 0x38, 0xFF);
+    let px = badge.x + s * 0.24;
+    let py = badge.y + s * 0.20;
+    let pw = s * 0.52;
+    let ph = s * 0.60;
+    let cut = s * 0.20;
+    // Page body, then the folded corner as two triangles.
+    g.fill_rrect(
+        Rect::new(px, py + cut * 0.5, pw - cut * 0.5, ph - cut * 0.5),
+        s * 0.05,
+        paper,
+    );
+    g.fill_rect(Rect::new(px, py, pw - cut, ph - cut), paper);
+    fill_polygon(
+        g,
+        &[
+            (px + pw - cut, py),
+            (px + pw, py + cut),
+            (px + pw - cut, py + cut),
+        ],
+        fold,
+    );
+}
+
+/// Toolbar colour control: an `A` over a bar painted in the colour that would
+/// be applied. The glyph and the bar share one centre line.
+pub fn color_button(
+    gfx: &mut Gfx,
+    r: Rect,
+    highlight: bool,
+    glyph: Rgba,
+    bar: Rgba,
+    base: Rgba,
+) {
+    let cx = r.x + r.w * 0.5;
+    if highlight {
+        // Marker nib behind the letter.
+        gfx.fill_rrect(
+            Rect::new(cx - 6.5, r.y + 7.0, 13.0, 11.0),
+            2.5,
+            if bar.3 == 0 { base } else { bar },
+        );
+        gfx.draw_text(
+            "A",
+            Rect::new(cx - 10.0, r.y + 4.5, 20.0, 16.0),
+            "Segoe UI",
+            12.0,
+            true,
+            false,
+            glyph,
+            1,
+        );
+    } else {
+        gfx.draw_text(
+            "A",
+            Rect::new(cx - 10.0, r.y + 4.0, 20.0, 17.0),
+            "Segoe UI",
+            13.0,
+            true,
+            false,
+            glyph,
+            1,
+        );
+    }
+    let bw = 14.0;
+    let bh = 3.4;
+    let bar_r = Rect::new(cx - bw * 0.5, r.y + r.h - 10.0, bw, bh);
+    if bar.3 < 255 {
+        gfx.fill_rrect(bar_r, bh * 0.5, base);
+    }
+    gfx.fill_rrect(bar_r, bh * 0.5, bar);
+    if bar.3 == 0 {
+        gfx.stroke_rrect(bar_r, bh * 0.5, glyph.with_alpha(0x60), 1.0);
+    }
+}
