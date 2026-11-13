@@ -14,4 +14,18 @@ taskkill //IM NoteRift.exe //F >/dev/null 2>&1 || true
 echo "==> building NoteRift.exe (release)"
 cargo build --release -p noterift
 
-mkdir
+mkdir -p dist
+$SIGN -Path target/release/NoteRift.exe
+cp -f target/release/NoteRift.exe dist/NoteRift.exe
+
+echo "==> building MSI"
+"$WIX/candle.exe" -nologo -arch x64 -dVersion="$VERSION.0" \
+  -out dist/NoteRift.wixobj installer/NoteRift.wxs
+"$WIX/light.exe" -nologo -ext WixUIExtension -cultures:en-us \
+  -out "dist/NoteRift-$VERSION-x64.msi" dist/NoteRift.wixobj
+rm -f dist/NoteRift.wixobj
+
+$SIGN -Path "dist/NoteRift-$VERSION-x64.msi"
+cp -f installer/signing/NoteRift-SelfSigned.cer dist/
+
+ls -la dist
