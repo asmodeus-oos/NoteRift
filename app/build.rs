@@ -20,4 +20,26 @@ FILEOS 0x40004
 FILETYPE 0x1
 BEGIN
     BLOCK "StringFileInfo"
-    
+    BEGIN
+        BLOCK "040904b0"
+        BEGIN
+            VALUE "CompanyName", "NoteRift"
+            VALUE "FileDescription", "NoteRift"
+            VALUE "FileVersion", "{version}"
+            VALUE "InternalName", "NoteRift"
+            VALUE "OriginalFilename", "NoteRift.exe"
+            VALUE "ProductName", "NoteRift"
+            VALUE "ProductVersion", "{version}"
+        END
+    END
+    BLOCK "VarFileInfo"
+    BEGIN
+        VALUE "Translation", 0x409, 1200
+    END
+END
+"#,
+        icon = icon.display().to_string().replace('\\', "\\\\"),
+    );
+
+    let out = PathBuf::from(env::var("OUT_DIR").unwrap()).join("noterift.rc");
+    fs::write(&out, 
