@@ -821,3 +821,420 @@ impl Doc {
         let mut b = Block {
             list: ListKind::Task,
             indent: self.paras[pi].block.indent,
+            ..Block::default()
+        };
+        b.line_height = self.paras[pi].block.line_height;
+        let at = Pos::new(pi, self.paras[pi].text.len());
+        let np = self.split_para(at, b);
+        self.version += 1;
+        np
+    }
+}
+
+/// List numbering for the whole document, one entry per paragraph.
+///
+/// Numbered runs restart at 1 for every new depth; the counters of shallower
+/// depths are kept so a parent list continues after a nested block. This is the
+/// single source of truth for the editor, the PDF writer and Markdown export.
+pub fn numbering(doc: &Doc) -> Vec<Option<usize>> {
+    let mut out: Vec<Option<usize>> = Vec::with_capacity(doc.paras.len());
+    let mut stack: Vec<(u8, usize)> = Vec::new();
+    let mut prev_kind = ListKind::None;
+    for p in &doc.paras {
+        if p.block.list != ListKind::Number {
+            stack.clear();
+            out.push(None);
+            prev_kind = p.block.list;
+            continue;
+        }
+        if prev_kind != ListKind::Number {
+            stack.clear();
+        }
+        let depth = p.block.indent;
+        while matches!(stack.last(), Some((d, _)) if *d > depth) {
+            stack.pop();
+        }
+        match stack.last_mut() {
+            Some((d, n)) if *d == depth => *n += 1,
+            _ => stack.push((depth, 1)),
+        }
+        out.push(stack.last().map(|(_, n)| *n));
+        prev_kind = p.block.list;
+    }
+    out
+}
+
+pub fn ordered(a: Pos, b: Pos) -> (Pos, Pos) {
+    if a <= b {
+        (a, b)
+    } else {
+        (b, a)
+    }
+}
+
+pub fn is_word_char(c: char) -> bool {
+    c.is_alphanumeric()
+        || c == '_'
+        || c == '\''
+        || c == '\u{2019}'
+        || ('\u{0300}'..='\u{036F}').contains(&c)
+}
+
+fn normalize_spans(mut spans: Vec<Span>) -> Vec<Span> {    spans.retain(|s| s.end > s.start);
+    spans.sort_by_key(|s| s.start);
+    let mut out: Vec<Span> = Vec::with_capacity(spans.len());
+    for s in spans {
+        if let Some(last) = out.last_mut() {
+            if last.end == s.start && last.fmt == s.fmt {
+                last.end = s.end;
+                continue;
+            }
+            if last.end == s.start && last.start == s.start {
+                // Defensive: fully overlapped duplicate.
+                continue;
+            }
+        }
+        out.push(s);
+    }
+    out
+}
+
+fn spans_insert(spans: &mut Vec<Span>, off: usize, n: usize) {
+    if n == 0 || spans.is_empty() {
+        return;
+    }
+    let mut i = 0;
+    for (k, s) in spans.iter().enumerate() {
+        if s.start < off {
+            i = k;
+        }
+    }
+    spans[i].end += n;
+    for s in spans.iter_mut().skip(i + 1) {
+        s.start += n;
+        s.end += n;
+    }
+}
+
+fn spans_delete(spans: &mut Vec<Span>, start: usize, end: usize) {
+    let n = end - start;
+    if n == 0 {
+        return;
+    }
+    let mut out = Vec::with_capacity(spans.len() + 1);
+    for s in spans.drain(..) {
+        if s.end <= start {
+            out.push(s);
+        } else if s.start >= end {
+            out.push(Span {
+                start: s.start - n,
+                end: s.end - n,
+                fmt: s.fmt,
+            });
+        } else {
+            if s.start < start {
+                out.push(Span {
+                    start: s.start,
+                    end: start,
+                    fmt: s.fmt.clone(),
+                });
+            }
+            if s.end > end {
+                out.push(Span {
+                    start: end - n,
+                    end: s.end - n,
+                    fmt: s.fmt,
+                });
+            }
+        }
+    }
+    *spans = normalize_spans(out);
+}
+
+/// Repair spans loaded from disk: clamp to the text, snap to UTF-8 boundaries,
+/// fill gaps with default formatting and merge neighbours.
+pub fn normalize_file_spans(text: &str, spans: Vec<Span>) -> Vec<Span> {
+    let len = text.len();
+    if len == 0 {
+        return Vec::new();
+    }
+    let mut sorted: Vec<Span> = Vec::new();
+    for s in spans {
+        let mut a = s.start.min(len);
+        let mut b = s.end.min(len);
+        while a > 0 && !text.is_char_boundary(a) {
+            a -= 1;
+        }
+        while b < len && !text.is_char_boundary(b) {
+            b += 1;
+        }
+        if b > a {
+            sorted.push(Span {
+                start: a,
+                end: b,
+                fmt: s.fmt,
+            });
+        }
+    }
+    sorted.sort_by_key(|s| (s.start, s.end));
+    let mut out: Vec<Span> = Vec::new();
+    let mut cur = 0usize;
+    for s in sorted {
+        let start = s.start.max(cur);
+        if start > cur {
+            out.push(Span {
+                start: cur,
+                end: start,
+                fmt: Fmt::default(),
+            });
+            cur = start;
+        }
+        if s.end > cur {
+            out.push(Span {
+                start: cur,
+                end: s.end,
+                fmt: s.fmt,
+            });
+            cur = s.end;
+        }
+    }
+    if cur < len {
+        out.push(Span {
+            start: cur,
+            end: len,
+            fmt: Fmt::default(),
+        });
+    }
+    normalize_spans(out)
+}
+
+pub fn clip_spans(spans: &[Span], start: usize, end: usize) -> Vec<Span> {    let mut out = Vec::new();
+    for s in spans {
+        let a = s.start.max(start);
+        let b = s.end.min(end);
+        if b > a {
+            out.push(Span {
+                start: a - start,
+                end: b - start,
+                fmt: s.fmt.clone(),
+            });
+        }
+    }
+    normalize_spans(out)
+}
+
+/// A run of identically-formatted text, ready for DirectWrite.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Run {
+    pub start: usize,
+    pub end: usize,
+    pub fmt: Fmt,
+}
+
+pub fn runs_for(p: &Para, default: &Fmt) -> Vec<Run> {
+    let len = p.text.len();
+    if len == 0 {
+        return vec![Run {
+            start: 0,
+            end: 0,
+            fmt: default.clone(),
+        }];
+    }
+    let mut out = Vec::new();
+    let mut cursor = 0usize;
+    for s in &p.spans {
+        if s.start > cursor {
+            out.push(Run {
+                start: cursor,
+                end: s.start,
+                fmt: default.clone(),
+            });
+        }
+        let a = s.start.max(cursor);
+        if s.end > a {
+            out.push(Run {
+                start: a,
+                end: s.end,
+                fmt: s.fmt.clone(),
+            });
+            cursor = s.end;
+        }
+    }
+    if cursor < len {
+        out.push(Run {
+            start: cursor,
+            end: len,
+            fmt: default.clone(),
+        });
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn doc(s: &str) -> Doc {
+        let mut d = Doc::new("Segoe UI Variable Text", 15.0);
+        d.paras = s.split('\n').map(Para::new).collect();
+        d
+    }
+
+    #[test]
+    fn typing_and_newlines() {
+        let mut d = doc("");
+        let p = d.insert_text(Pos::new(0, 0), "hello\nworld");
+        assert_eq!(d.paras.len(), 2);
+        assert_eq!(d.paras[0].str(), "hello");
+        assert_eq!(d.paras[1].str(), "world");
+        assert_eq!(p, Pos::new(1, 5));
+        assert_eq!(d.word_count(), 2);
+        assert_eq!(d.char_count(), 10);
+    }
+
+    #[test]
+    fn enter_splits_and_carries_block() {
+        let mut d = doc("one two");
+        d.paras[0].block.list = ListKind::Task;
+        d.paras[0].block.indent = 2;
+        let p = d.insert_text(Pos::new(0, 3), "\n");
+        assert_eq!(p, Pos::new(1, 0));
+        assert_eq!(d.paras[0].str(), "one");
+        assert_eq!(d.paras[1].str(), " two");
+        assert_eq!(d.paras[1].block.list, ListKind::Task);
+        assert_eq!(d.paras[1].block.indent, 2);
+        assert!(!d.paras[1].block.checked);
+    }
+
+    #[test]
+    fn delete_across_paragraphs_merges() {
+        let mut d = doc("abc\ndef\nghi");
+        let p = d.delete_range(Pos::new(0, 1), Pos::new(2, 1));
+        assert_eq!(p, Pos::new(0, 1));
+        assert_eq!(d.paras.len(), 1);
+        assert_eq!(d.paras[0].str(), "ahi");
+    }
+
+    #[test]
+    fn format_toggle_splits_and_merges() {
+        let mut d = doc("hello world");
+        d.apply_fmt(Pos::new(0, 0), Pos::new(0, 5), &mut |f| f.bold = true);
+        assert_eq!(d.paras[0].spans.len(), 2);
+        assert!(d.paras[0].spans[0].fmt.bold);
+        assert!(!d.paras[0].spans[1].fmt.bold);
+        assert_eq!(d.fmt_at(Pos::new(0, 2)).bold, true);
+        assert_eq!(d.fmt_at(Pos::new(0, 7)).bold, false);
+        // typing inside the bold span stays bold
+        d.insert_text(Pos::new(0, 2), "X");
+        assert_eq!(d.paras[0].str(), "heXllo world");
+        assert!(d.fmt_at(Pos::new(0, 2)).bold);
+        // toggle the whole thing -> uniform again
+        d.toggle_flag(Pos::new(0, 0), Pos::new(0, 12), |f| f.bold, |f, v| f.bold = v);
+        assert_eq!(d.paras[0].spans.len(), 1);
+        assert!(d.paras[0].spans[0].fmt.bold);
+    }
+
+    #[test]
+    fn delete_inside_bold_span_keeps_partition() {
+        let mut d = doc("abcdef");
+        d.apply_fmt(Pos::new(0, 1), Pos::new(0, 4), &mut |f| f.italic = true);
+        d.delete_range(Pos::new(0, 2), Pos::new(0, 5));
+        assert_eq!(d.paras[0].str(), "abf");
+        let total: usize = d.paras[0].spans.iter().map(|s| s.end - s.start).sum();
+        assert_eq!(total, 3);
+        // contiguous partition
+        let mut cur = 0;
+        for s in &d.paras[0].spans {
+            assert_eq!(s.start, cur);
+            cur = s.end;
+        }
+        assert_eq!(cur, 3);
+    }
+
+    #[test]
+    fn word_range_unicode() {
+        let d = doc("héllo, 世界! don't");
+        let (a, b) = d.word_range_at(Pos::new(0, 1));
+        assert_eq!(d.paras[0].text.slice(a.off, b.off), "héllo");
+        let (a, b) = d.word_range_at(Pos::new(0, 9));
+        assert_eq!(d.paras[0].text.slice(a.off, b.off), "世界");
+        let (a, b) = d.word_range_at(Pos::new(0, 16));
+        assert_eq!(d.paras[0].text.slice(a.off, b.off), "don't");
+    }
+
+    #[test]
+    fn selection_text_spans_paras() {
+        let d = doc("one\ntwo\nthree");
+        let s = d.selection_text(Sel {
+            anchor: Pos::new(0, 1),
+            caret: Pos::new(2, 2),
+        });
+        assert_eq!(s, "ne\ntwo\nth");
+    }
+
+    #[test]
+    fn runs_cover_whole_paragraph() {
+        let mut d = doc("abcdef");
+        d.apply_fmt(Pos::new(0, 2), Pos::new(0, 4), &mut |f| f.bold = true);
+        let runs = runs_for(&d.paras[0], &d.default_fmt());
+        assert_eq!(runs[0].start, 0);
+        assert_eq!(runs.last().unwrap().end, 6);
+        let total: usize = runs.iter().map(|r| r.end - r.start).sum();
+        assert_eq!(total, 6);
+        assert_eq!(runs.len(), 3);
+    }
+
+    #[test]
+    fn typed_text_keeps_its_own_format() {
+        let mut d = doc("hello world");
+        let bold = Fmt {
+            bold: true,
+            ..Default::default()
+        };
+        d.insert_typed(Pos::new(0, 5), "!", &bold);
+        assert!(d.fmt_at(Pos::new(0, 5)).bold);
+        assert!(!d.fmt_at(Pos::new(0, 4)).bold);
+        assert!(!d.fmt_at(Pos::new(0, 6)).bold);
+        // The partition stays contiguous and covers the paragraph.
+        let mut cur = 0;
+        for s in &d.paras[0].spans {
+            assert_eq!(s.start, cur);
+            cur = s.end;
+        }
+        assert_eq!(cur, 12);
+        // ...and typing in the middle of the new run stays bold.
+        d.insert_typed(Pos::new(0, 6), "?", &bold);
+        assert!(d.fmt_at(Pos::new(0, 6)).bold);
+        assert!(d.fmt_at(Pos::new(0, 5)).bold);
+    }
+
+    #[test]
+    fn numbering_restarts_per_depth_and_resumes_parents() {
+        let mut d = doc("a\nb\nc\nd\ne");
+        for i in [0usize, 1, 2, 3, 4] {
+            d.paras[i].block.list = ListKind::Number;
+        }
+        d.paras[1].block.indent = 1;
+        d.paras[2].block.indent = 1;
+        assert_eq!(
+            numbering(&d),
+            vec![Some(1), Some(1), Some(2), Some(2), Some(3)]
+        );
+        // Interrupting with a plain paragraph restarts the run.
+        d.paras[3].block.list = ListKind::None;
+        assert_eq!(numbering(&d)[4], Some(1));
+    }
+
+    #[test]
+    fn empty_para_inherits_previous_fmt() {
+        let mut d = doc("a\n");
+        d.apply_fmt(Pos::new(0, 0), Pos::new(0, 1), &mut |f| {
+            f.bold = true;
+            f.color = Some(Rgba::rgb(232, 184, 75));
+        });
+        assert!(d.typing_fmt(Pos::new(1, 0)).bold);
+        let p = d.insert_text(Pos::new(1, 0), "x");
+        assert_eq!(p, Pos::new(1, 1));
+        assert!(d.fmt_at(Pos::new(1, 0)).bold);
+    }
+}
