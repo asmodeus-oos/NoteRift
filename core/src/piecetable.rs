@@ -85,4 +85,85 @@ impl PieceTable {
             len: text.len(),
         };
         let (idx, local) = self.locate(off);
-        if idx >= self.pieces
+        if idx >= self.pieces.len() {
+            self.pieces.push(np);
+        } else if local == 0 {
+            self.pieces.insert(idx, np);
+        } else {
+            let p = self.pieces[idx];
+            if local == p.len {
+                self.pieces.insert(idx + 1, np);
+            } else {
+                self.pieces[idx].len = local;
+                self.pieces.insert(
+                    idx + 1,
+                    Piece {
+                        add: p.add,
+                        start: p.start + local,
+                        len: p.len - local,
+                    },
+                );
+                self.pieces.insert(idx + 1, np);
+            }
+        }
+        self.len += text.len();
+        self.coalesce();
+    }
+
+    pub fn remove(&mut self, range: Range<usize>) {
+        let start = range.start.min(self.len);
+        let end = range.end.min(self.len);
+        if start >= end {
+            return;
+        }
+        let mut out: Vec<Piece> = Vec::with_capacity(self.pieces.len() + 1);
+        let mut acc = 0usize;
+        for p in self.pieces.iter().copied() {
+            let p_start = acc;
+            let p_end = acc + p.len;
+            acc = p_end;
+            if p_end <= start || p_start >= end {
+                out.push(p);
+                continue;
+            }
+            if p_start < start {
+                out.push(Piece {
+                    len: start - p_start,
+                    ..p
+                });
+            }
+            if p_end > end {
+                out.push(Piece {
+                    start: p.start + (end - p_start),
+                    len: p_end - end,
+                    ..p
+                });
+            }
+        }
+        self.pieces = out;
+        self.len -= end - start;
+        self.coalesce();
+    }
+
+    fn coalesce(&mut self) {
+        let mut out: Vec<Piece> = Vec::with_capacity(self.pieces.len());
+        for p in self.pieces.drain(..) {
+            if p.len == 0 {
+                continue;
+            }
+            if let Some(last) = out.last_mut() {
+                if last.add == p.add && last.start + last.len == p.start {
+                    last.len += p.len;
+                    continue;
+                }
+            }
+            out.push(p);
+        }
+        self.pieces = out;
+    }
+
+    pub fn to_string(&self) -> String {
+        let mut s = String::with_capacity(self.len);
+        for p in &self.pieces {
+            let src = if p.add { &self.add } else { &self.orig };
+    
