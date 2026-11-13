@@ -1,4 +1,7 @@
 # Build output
 /target/
 /dist/
-*.wi
+*.wixobj
+*.wixpdb
+
+# Vendored WiX toolc
