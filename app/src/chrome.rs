@@ -439,4 +439,228 @@ impl Bar<'_> {
 }
 
 /// (on, mixed) pair for a tri-state toolbar toggle.
-fn tri(s: FlagState) -> (b
+fn tri(s: FlagState) -> (bool, bool) {
+    match s {
+        FlagState::On => (true, false),
+        FlagState::Mixed => (false, true),
+        FlagState::Off => (false, false),
+    }
+}
+
+/// One entry in the main toolbar cluster.
+enum Tb {
+    Sep,
+    /// Action, glyph, active, mixed, enabled.
+    Icon(Act, Icon, bool, bool, bool),
+    /// Action, is-highlight, active, swatch colour.
+    Color(Act, bool, bool, Rgba),
+    Font(String),
+    Stepper(f32),
+}
+
+/// Row pitch of the toolbar when it wraps.
+const TB_ROW: f32 = 34.0;
+
+impl Tb {
+    fn width(&self) -> f32 {
+        match self {
+            Tb::Sep => 13.0,
+            Tb::Icon(..) | Tb::Color(..) => 34.0,
+            Tb::Font(_) => 144.0,
+            Tb::Stepper(_) => 100.0,
+        }
+    }
+}
+
+/// Give every entry a slot, wrapping to a new row whenever the next control
+/// would run into the utility cluster (first row) or past the window edge.
+/// Returns the slots and the total height the toolbar needs.
+fn tb_layout(items: &[Tb], row0: f32, full: f32) -> (Vec<Option<(f32, f32)>>, f32) {
+    let mut slots: Vec<Option<(f32, f32)>> = Vec::with_capacity(items.len());
+    let mut x = 14.0f32;
+    let mut row = 0.0f32;
+    for (i, it) in items.iter().enumerate() {
+        let limit = if row == 0.0 { row0 } else { full };
+        if x + it.width() > limit && x > 14.0 {
+            x = 14.0;
+            row += TB_ROW;
+            // A separator left dangling at the end of a row is dropped.
+            if i > 0 && matches!(items[i - 1], Tb::Sep) {
+                slots[i - 1] = None;
+            }
+        }
+        if matches!(it, Tb::Sep) && x <= 14.0 {
+            slots.push(None);
+            continue;
+        }
+        slots.push(Some((x, 8.0 + row)));
+        x += it.width();
+    }
+    (slots, 8.0 + row + 30.0 + 8.0)
+}
+
+pub fn toolbar(app: &App, gfx: &mut Gfx, hits: &mut Vec<Hit>, w: f32, y: f32) -> f32 {
+    let theme = &app.theme;
+    let f = app.eff_fmt();
+    let block = app.tab().doc.block_at(app.tab().sel.caret);
+    let font_name = f
+        .font
+        .clone()
+        .unwrap_or_else(|| app.tab().doc.default_font.clone());
+
+    let can_undo = !app.tab().undo.is_empty();
+    let can_redo = !app.tab().redo.is_empty();
+    let size = app.size_here();
+
+    // Utility cluster, right aligned on the first row. Print, Share and the
+    // theme toggle live on the tab bar instead.
+    let find_open = app.tab().find.open;
+    let items_util: [(Act, Icon, bool); 4] = [
+        (Act::Search, Icon::Search, find_open),
+        (Act::Save, Icon::Save, false),
+        (Act::Copy, Icon::Copy, false),
+        (Act::Delete, Icon::Trash, false),
+    ];
+    let util_w = items_util.len() as f32 * 34.0;
+    let start = (w - 14.0 - util_w).max(360.0);
+
+    let text_col = f.color.unwrap_or(theme.text);
+    let hi_col = f.highlight.unwrap_or(Rgba(0, 0, 0, 0));
+    let (b_on, b_mix) = tri(app.flag_state(|f| f.bold));
+    let (i_on, i_mix) = tri(app.flag_state(|f| f.italic));
+    let (u_on, u_mix) = tri(app.flag_state(|f| f.underline));
+    let (s_on, s_mix) = tri(app.flag_state(|f| f.strike));
+    let items = vec![
+        Tb::Icon(Act::Undo, Icon::Undo, false, false, can_undo),
+        Tb::Icon(Act::Redo, Icon::Redo, false, false, can_redo),
+        Tb::Sep,
+        Tb::Icon(Act::Bold, Icon::Bold, b_on, b_mix, true),
+        Tb::Icon(Act::Italic, Icon::Italic, i_on, i_mix, true),
+        Tb::Icon(Act::Underline, Icon::Underline, u_on, u_mix, true),
+        Tb::Icon(Act::Strike, Icon::Strike, s_on, s_mix, true),
+        Tb::Sep,
+        Tb::Font(font_name),
+        Tb::Stepper(size),
+        Tb::Icon(Act::LineHeight, Icon::LineHeight, false, false, true),
+        Tb::Sep,
+        Tb::Color(Act::TextColor, false, f.color.is_some(), text_col),
+        Tb::Color(Act::HighlightColor, true, f.highlight.is_some(), hi_col),
+        Tb::Sep,
+        Tb::Icon(Act::Bullet, Icon::BulletList, block.list == ListKind::Bullet, false, true),
+        Tb::Icon(Act::Number, Icon::NumberList, block.list == ListKind::Number, false, true),
+        Tb::Icon(Act::Task, Icon::Checklist, block.list == ListKind::Task, false, true),
+        Tb::Sep,
+        Tb::Icon(Act::IndentDec, Icon::IndentDec, false, false, true),
+        Tb::Icon(Act::IndentInc, Icon::IndentInc, false, false, true),
+    ];
+    // The first row must stop short of the utility cluster; later rows may use
+    // the full width of the window.
+    let (slots, h) = tb_layout(&items, start - 22.0, w - 14.0);
+
+    gfx.fill_rect(Rect::new(0.0, y, w, h), theme.chrome(0x66));
+    gfx.line(0.0, y + h - 0.5, w, y + h - 0.5, theme.hairline, 1.0);
+
+    for (it, slot) in items.iter().zip(slots.iter()) {
+        let Some((sx, sy)) = *slot else {
+            continue;
+        };
+        let mut bar = Bar {
+            gfx,
+            theme,
+            hits,
+            hover: app.hover,
+            pressed: app.pressed,
+            x: sx,
+            y: y + sy,
+            h: 30.0,
+        };
+        match it {
+            Tb::Sep => bar.sep(),
+            Tb::Icon(act, kind, active, mixed, enabled) => {
+                bar.icon_state(*act, *kind, *active, *mixed, *enabled);
+            }
+            Tb::Color(act, hi, active, col) => bar.color(*act, *hi, *active, *col),
+            Tb::Font(name) => bar.font(Act::FontPicker, name, 140.0),
+            Tb::Stepper(sz) => bar.size_stepper(*sz, app.size_edit.as_ref(), app.now),
+        }
+    }
+
+    let mut bar = Bar {
+        gfx,
+        theme,
+        hits,
+        hover: app.hover,
+        pressed: app.pressed,
+        x: start,
+        y: y + 8.0,
+        h: 30.0,
+    };
+    for (act, icon, active) in items_util {
+        bar.icon(act, icon, active);
+    }
+    if app.tab().dirty {
+        let sx = start + 3.0 * 34.0 + 26.0;
+        bar.gfx.fill_circle(sx, y + 11.0, 2.4, theme.text_muted);
+    }
+
+    y + h
+}
+
+pub fn canvas_bg(app: &App, gfx: &mut Gfx, r: Rect) {
+    gfx.fill_rect(r, app.theme.chrome(0x40));
+}
+
+pub fn page(app: &App, gfx: &mut Gfx, r: Rect) {
+    let theme = &app.theme;
+    gfx.fill_rect(r, theme.card.with_alpha(0xF4));
+    gfx.line(r.x, r.y + 0.5, r.right(), r.y + 0.5, theme.hairline, 1.0);
+}
+
+pub fn status(app: &App, gfx: &mut Gfx, _hits: &mut Vec<Hit>, w: f32, y: f32) {
+    let theme = &app.theme;
+    let h = Metrics::STATUS_H;
+    gfx.fill_rect(Rect::new(0.0, y, w, h), theme.chrome(0x88));
+    gfx.line(0.0, y + 0.5, w, y + 0.5, theme.hairline, 1.0);
+
+    let t = app.tab();
+    let (ln, col) = t.doc.line_col(t.sel.caret);
+    let left = format!("Ln {ln}, Col {col}");
+    gfx.draw_text(
+        &left,
+        Rect::new(16.0, y + 7.0, 150.0, 16.0),
+        "Segoe UI",
+        11.5,
+        false,
+        false,
+        theme.text_muted,
+        0,
+    );
+    let words = t.doc.word_count();
+    let chars = t.doc.char_count();
+    let mid = format!("{words} words  \u{00B7}  {chars} characters");
+    gfx.draw_text(
+        &mid,
+        Rect::new(110.0, y + 7.0, 280.0, 16.0),
+        "Segoe UI",
+        11.5,
+        false,
+        false,
+        theme.text_faint,
+        0,
+    );
+    let right = format!(
+        "{}{}",
+        if t.dirty { "\u{25CF} " } else { "" },
+        format!("Edited {}", time_ago(t.last_edit, nrcore::now_unix()))
+    );
+    gfx.draw_text(
+        &right,
+        Rect::new(w - 250.0, y + 7.0, 234.0, 16.0),
+        "Segoe UI",
+        11.5,
+        false,
+        false,
+        theme.text_faint,
+        2,
+    );
+}
