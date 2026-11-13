@@ -1,0 +1,87 @@
+//! Design tokens. Two complete token sets (light / dark); switching swaps the
+//! whole set so every surface re-skins in the same frame.
+
+use crate::color::Rgba;
+
+#[derive(Clone, Debug)]
+pub struct Theme {
+    pub dark: bool,
+    /// Opaque tint behind [`Theme::chrome`]; kept as a token so the light/dark
+    /// cross-fade can move the translucent chrome continuously.
+    pub chrome_tint: Rgba,
+    pub mica_tint: Rgba,
+    pub window_bg: Rgba,
+    pub card: Rgba,
+    pub card_border: Rgba,
+    pub raised: Rgba,
+    pub raised_border: Rgba,
+    pub sunken: Rgba,
+    pub control_hover: Rgba,
+    pub control_pressed: Rgba,
+    pub control_active: Rgba,
+    pub text: Rgba,
+    pub text_muted: Rgba,
+    pub text_faint: Rgba,
+    pub text_on_accent: Rgba,
+    pub hairline: Rgba,
+    pub hairline_strong: Rgba,
+    pub accent: Rgba,
+    pub accent_soft: Rgba,
+    pub accent_strong: Rgba,
+    pub caret: Rgba,
+    pub selection: Rgba,
+    pub find_match: Rgba,
+    pub find_current: Rgba,
+    pub scrollbar: Rgba,
+    pub scrollbar_hover: Rgba,
+    pub shadow: Rgba,
+    pub danger: Rgba,
+    pub task_done: Rgba,
+}
+
+/// Chrome "accent": the interface is strictly monochrome, so this is just the
+/// strongest neutral of the active set. Colour lives in the document only.
+pub const ACCENT: Rgba = Rgba(0x1A, 0x1A, 0x1A, 0xFF);
+
+impl Theme {
+    pub fn light() -> Self {
+        Theme {
+            dark: false,
+            chrome_tint: Rgba::rgb(0xF6, 0xF6, 0xF6),
+            mica_tint: Rgba::rgba(0xFA, 0xFA, 0xFA, 0x8C),
+            window_bg: Rgba::rgb(0xF3, 0xF3, 0xF3),
+            card: Rgba::rgb(0xFF, 0xFF, 0xFF),
+            card_border: Rgba::rgba(0, 0, 0, 0x12),
+            raised: Rgba::rgba(0xFC, 0xFC, 0xFC, 0xFA),
+            raised_border: Rgba::rgba(0, 0, 0, 0x1C),
+            sunken: Rgba::rgba(0, 0, 0, 0x06),
+            control_hover: Rgba::rgba(0, 0, 0, 0x08),
+            control_pressed: Rgba::rgba(0, 0, 0, 0x12),
+            control_active: Rgba::rgba(0, 0, 0, 0x0E),
+            text: Rgba::rgb(0x1A, 0x1A, 0x1A),
+            text_muted: Rgba::rgb(0x5E, 0x5E, 0x5E),
+            // ≥4.5:1 against the light card and window backgrounds (WCAG AA
+            // for the 11–11.5px status bar and menu shortcuts).
+            text_faint: Rgba::rgb(0x6B, 0x6B, 0x6B),
+            text_on_accent: Rgba::rgb(0xFF, 0xFF, 0xFF),
+            hairline: Rgba::rgba(0, 0, 0, 0x12),
+            hairline_strong: Rgba::rgba(0, 0, 0, 0x24),
+            accent: ACCENT,
+            accent_soft: Rgba::rgba(0, 0, 0, 0x3A),
+            accent_strong: Rgba::rgb(0x38, 0x38, 0x38),
+            caret: Rgba::rgb(0x1A, 0x1A, 0x1A),
+            selection: Rgba::rgba(0x1A, 0x1A, 0x1A, 0x1E),
+            find_match: Rgba::rgba(0x1A, 0x1A, 0x1A, 0x14),
+            find_current: Rgba::rgba(0x1A, 0x1A, 0x1A, 0x30),
+            scrollbar: Rgba::rgba(0, 0, 0, 0x2A),
+            scrollbar_hover: Rgba::rgba(0, 0, 0, 0x4A),
+            shadow: Rgba::rgba(0, 0, 0, 0x1E),
+            danger: Rgba::rgb(0xC4, 0x2B, 0x1C),
+            task_done: Rgba::rgb(0x8E, 0x8E, 0x8E),
+        }
+    }
+
+    pub fn dark() -> Self {
+        Theme {
+            dark: true,
+         
