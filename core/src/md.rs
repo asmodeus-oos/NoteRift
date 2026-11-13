@@ -78,4 +78,82 @@ fn inline(text: &str, spans: &[crate::doc::Span]) -> String {
 
 /// A plain paragraph whose first characters would be read back as a list or
 /// thematic break gets its marker escaped, so structure survives a round trip.
-fn protect_line_start(s: &str) -> Str
+fn protect_line_start(s: &str) -> String {
+    let b = s.as_bytes();
+    match b.first() {
+        Some(b'-') | Some(b'+') if b.get(1) == Some(&b' ') => format!("\\{s}"),
+        Some(c) if c.is_ascii_digit() => {
+            let mut i = 0;
+            while i < b.len() && b[i].is_ascii_digit() {
+                i += 1;
+            }
+            if i > 0
+                && i + 1 < b.len()
+                && (b[i] == b'.' || b[i] == b')')
+                && b[i + 1] == b' '
+            {
+                let mut out = String::with_capacity(s.len() + 1);
+                out.push_str(&s[..i]);
+                out.push('\\');
+                out.push_str(&s[i..]);
+                out
+            } else {
+                s.to_string()
+            }
+        }
+        _ => s.to_string(),
+    }
+}
+
+pub fn to_markdown(doc: &Doc) -> String {
+    let mut out = String::new();
+    let numbers = numbering(doc);
+
+    for (pi, p) in doc.paras.iter().enumerate() {
+        let text = p.text.to_string();
+        let mut line = String::new();
+        let indent = "  ".repeat(p.block.indent as usize);
+        match p.block.list {
+            ListKind::None => {
+                line.push_str(&indent);
+            }
+            ListKind::Bullet => {
+                line.push_str(&indent);
+                line.push_str("- ");
+            }
+            ListKind::Number => {
+                let num = numbers.get(pi).copied().flatten().unwrap_or(1);
+                line.push_str(&indent);
+                line.push_str(&format!("{num}. "));
+            }
+            ListKind::Task => {
+                line.push_str(&indent);
+                line.push_str(if p.block.checked { "- [x] " } else { "- [ ] " });
+            }
+        }
+        let body = inline(&text, &p.spans);
+        if p.block.list == ListKind::None {
+            line.push_str(&protect_line_start(&body));
+        } else {
+            line.push_str(&body);
+        }
+        out.push_str(line.trim_end_matches(' '));
+        out.push('\n');
+        if p.block.list == ListKind::None {
+            out.push('\n');
+        }
+    }
+    // Collapse runs of blank lines and end with exactly one newline.
+    while out.ends_with('\n') {
+        out.pop();
+    }
+    if !out.is_empty() {
+        out.push('\n');
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate:
