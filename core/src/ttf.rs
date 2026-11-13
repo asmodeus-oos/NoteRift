@@ -357,4 +357,173 @@ pub fn faces_for_family(family: &str) -> Option<[&'static str; 4]> {
         ["consola.ttf", "consolab.ttf", "consolai.ttf", "consolaz.ttf"]
     } else if f.starts_with("courier") {
         ["cour.ttf", "courbd.ttf", "couri.ttf", "courbi.ttf"]
-    } else if f.starts_with("verda
+    } else if f.starts_with("verdana") {
+        ["verdana.ttf", "verdanab.ttf", "verdanai.ttf", "verdanaz.ttf"]
+    } else if f.starts_with("tahoma") {
+        ["tahoma.ttf", "tahomabd.ttf", "tahoma.ttf", "tahomabd.ttf"]
+    } else if f.starts_with("trebuchet") {
+        ["trebuc.ttf", "trebucbd.ttf", "trebucit.ttf", "trebucbi.ttf"]
+    } else if f.starts_with("cascadia") {
+        ["CascadiaCode.ttf", "CascadiaCode.ttf", "CascadiaCode.ttf", "CascadiaCode.ttf"]
+    } else if f.starts_with("cambria") {
+        ["cambria.ttc", "cambriab.ttf", "cambriai.ttf", "cambriaz.ttf"]
+    } else if f.starts_with("candara") {
+        ["candara.ttf", "candarab.ttf", "candarai.ttf", "candaraz.ttf"]
+    } else if f.starts_with("corbel") {
+        ["corbel.ttf", "corbelb.ttf", "corbeli.ttf", "corbelz.ttf"]
+    } else if f.starts_with("constantia") {
+        ["constan.ttf", "constanb.ttf", "constani.ttf", "constanz.ttf"]
+    } else if f.starts_with("palatino") {
+        ["pala.ttf", "palab.ttf", "palai.ttf", "palabi.ttf"]
+    } else if f.starts_with("franklin") {
+        ["framd.ttf", "framdb.ttf", "framdi.ttf", "framdz.ttf"]
+    } else if f.starts_with("lucida console") {
+        ["lucon.ttf", "lucon.ttf", "lucon.ttf", "lucon.ttf"]
+    } else if f.starts_with("lucida sans") {
+        ["lsans.ttf", "lsansd.ttf", "lsansi.ttf", "lsansdi.ttf"]
+    } else {
+        return None;
+    };
+    Some(m)
+}
+
+pub fn fonts_dir() -> PathBuf {
+    PathBuf::from(r"C:\Windows\Fonts")
+}
+
+pub struct FontCache {
+    dir: PathBuf,
+    cache: HashMap<String, Option<Font>>,
+}
+
+impl Default for FontCache {
+    fn default() -> Self {
+        Self::new(fonts_dir())
+    }
+}
+
+impl FontCache {
+    pub fn new(dir: PathBuf) -> Self {
+        Self {
+            dir,
+            cache: HashMap::new(),
+        }
+    }
+
+    fn load(&mut self, file: &str) -> Option<Font> {
+        if let Some(f) = self.cache.get(file) {
+            return f.clone();
+        }
+        let path: PathBuf = self.dir.join(file);
+        let font = load_font_file(&path);
+        self.cache.insert(file.to_string(), font.clone());
+        font
+    }
+
+    /// Resolve a family name to four real faces, falling back to Segoe UI.
+    fn load_faces(&mut self, files: &[&'static str; 4]) -> [Option<Font>; 4] {
+        [
+            self.load(files[0]),
+            self.load(files[1]),
+            self.load(files[2]),
+            self.load(files[3]),
+        ]
+    }
+
+    pub fn resolve(&mut self, family: &str) -> FaceSet {
+        let mut set = FaceSet {
+            family: family.to_string(),
+            ..Default::default()
+        };
+        let mut fallback = false;
+        match faces_for_family(family) {
+            Some(files) => {
+                let faces = self.load_faces(&files);
+                set.regular = faces[0].clone();
+                set.bold = faces[1].clone();
+                set.italic = faces[2].clone();
+                set.bold_italic = faces[3].clone();
+                fallback = set.regular.is_none();
+            }
+            None => fallback = true,
+        }
+        // Fill anything missing (unknown family, absent face file, TTC-only
+        // family) from Segoe UI, which is always present.
+        let needs_fill = set.regular.is_none()
+            || set.bold.is_none()
+            || set.italic.is_none()
+            || set.bold_italic.is_none();
+        if needs_fill {
+            if let Some(files) = faces_for_family("Segoe UI") {
+                let faces = self.load_faces(&files);
+                if set.regular.is_none() {
+                    set.regular = faces[0].clone();
+                }
+                if set.bold.is_none() {
+                    set.bold = faces[1].clone();
+                }
+                if set.italic.is_none() {
+                    set.italic = faces[2].clone();
+                }
+                if set.bold_italic.is_none() {
+                    set.bold_italic = faces[3].clone();
+                }
+            }
+        }
+        set.fallback = fallback;
+        set
+    }
+}
+
+fn load_font_file(path: &Path) -> Option<Font> {
+    let data = std::fs::read(path).ok()?;
+    let name = path
+        .file_stem()
+        .map(|s| s.to_string_lossy().to_string())
+        .unwrap_or_else(|| "Font".into());
+    // TrueType collections are not supported for PDF embedding; fall back to
+    // the caller's Segoe UI path instead of failing the whole export.
+    if data.len() > 12 && &data[0..4] == b"ttcf" {
+        return None;
+    }
+    let bytes = data;
+    Font::parse(bytes, &name).ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_a_real_windows_font_and_measures_text() {
+        let path = fonts_dir().join("segoeui.ttf");
+        if !path.exists() {
+            eprintln!("segoeui.ttf not present, skipping");
+            return;
+        }
+        let f = load_font_file(&path).expect("parse segoeui.ttf");
+        assert!(f.units_per_em >= 1000);
+        assert!(f.num_glyphs > 100);
+        let a = f.gid('A');
+        assert_ne!(a, 0, "cmap must map 'A'");
+        let w = f.advance(a);
+        assert!(w > 0);
+        assert!(f.width("Hello, world", 15.0) > 60.0);
+        assert!(f.gid('é') != 0);
+        assert!(f.gid('—') != 0, "em dash should be present in Segoe UI");
+        assert!(f.ascent_1000() > 500.0);
+    }
+
+    #[test]
+    fn resolves_families_with_fallback() {
+        let mut c = FontCache::default();
+        let s = c.resolve("Georgia");
+        assert!(!s.is_empty());
+        assert!(s.face(true, true).is_some());
+        let s2 = c.resolve("No Such Font 123");
+        assert!(!s2.is_empty(), "falls back to Segoe UI");
+        assert!(s2.fallback, "an unknown family must be reported as substituted");
+        let s3 = c.resolve("Segoe UI");
+        assert!(!s3.fallback, "a known family must not be reported as substituted");
+    }
+}
