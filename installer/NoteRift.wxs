@@ -66,4 +66,65 @@
       </Component>
 
       <!-- File types. The app also registers the same mapping under HKCU on
-           first launch, which is what makes 
+           first launch, which is what makes it the default for the signed-in
+           user even when the app is run without the installer. -->
+      <Component Id="FileAssociations" Guid="D34B7E18-5C62-4A9F-BE71-8B2D4C6F0A35" Win64="yes">
+        <RegistryKey Root="HKCR" Key="NoteRift.Note">
+          <RegistryValue Type="string" Value="NoteRift note" KeyPath="yes" />
+        </RegistryKey>
+        <RegistryKey Root="HKCR" Key="NoteRift.Note\DefaultIcon">
+          <RegistryValue Type="string" Value="[INSTALLFOLDER]NoteRift.exe,0" />
+        </RegistryKey>
+        <RegistryKey Root="HKCR" Key="NoteRift.Note\shell\open\command">
+          <RegistryValue Type="string" Value="&quot;[INSTALLFOLDER]NoteRift.exe&quot; &quot;%1&quot;" />
+        </RegistryKey>
+
+        <RegistryKey Root="HKCR" Key="NoteRift.Markdown">
+          <RegistryValue Type="string" Value="Markdown document" />
+        </RegistryKey>
+        <RegistryKey Root="HKCR" Key="NoteRift.Markdown\DefaultIcon">
+          <RegistryValue Type="string" Value="[INSTALLFOLDER]NoteRift.exe,0" />
+        </RegistryKey>
+        <RegistryKey Root="HKCR" Key="NoteRift.Markdown\shell\open\command">
+          <RegistryValue Type="string" Value="&quot;[INSTALLFOLDER]NoteRift.exe&quot; &quot;%1&quot;" />
+        </RegistryKey>
+
+        <RegistryKey Root="HKCR" Key="NoteRift.Text">
+          <RegistryValue Type="string" Value="Text document" />
+        </RegistryKey>
+        <RegistryKey Root="HKCR" Key="NoteRift.Text\DefaultIcon">
+          <RegistryValue Type="string" Value="[INSTALLFOLDER]NoteRift.exe,0" />
+        </RegistryKey>
+        <RegistryKey Root="HKCR" Key="NoteRift.Text\shell\open\command">
+          <RegistryValue Type="string" Value="&quot;[INSTALLFOLDER]NoteRift.exe&quot; &quot;%1&quot;" />
+        </RegistryKey>
+
+        <RegistryKey Root="HKCR" Key=".noterift">
+          <RegistryValue Type="string" Value="NoteRift.Note" />
+        </RegistryKey>
+        <RegistryKey Root="HKCR" Key=".micanote">
+          <RegistryValue Type="string" Value="NoteRift.Note" />
+        </RegistryKey>
+        <RegistryKey Root="HKCR" Key=".md">
+          <RegistryValue Type="string" Value="NoteRift.Markdown" />
+        </RegistryKey>
+        <RegistryKey Root="HKCR" Key=".markdown">
+          <RegistryValue Type="string" Value="NoteRift.Markdown" />
+        </RegistryKey>
+        <RegistryKey Root="HKCR" Key=".txt">
+          <RegistryValue Type="string" Value="NoteRift.Text" />
+        </RegistryKey>
+      </Component>
+
+    </DirectoryRef>
+
+    <Feature Id="Everything" Title="NoteRift" Level="1" Absent="disallow">
+      <ComponentRef Id="MainExecutable" />
+      <ComponentRef Id="AppLicense" />
+      <ComponentRef Id="FileAssociations" />
+    </Feature>
+
+    <UIRef Id="WixUI_InstallDir" />
+    <WixVariable Id="WixUILicenseRtf" Value="installer\License.rtf" />
+  </Product>
+</Wix>
