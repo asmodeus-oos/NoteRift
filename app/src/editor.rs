@@ -482,4 +482,232 @@ fn draw_prefix(
     now: f64,
 ) {
     let p = &tab.doc.paras[pi];
-    if !p.block.list
+    if !p.block.list.is_list() {
+        return;
+    }
+    let top = pl.y - scroll;
+    let lh = line_h(pl.base_size, p.block.line_height.mult());
+    let cy = top + lh * 0.5;
+    let x = pl.text_x - 14.0;
+    let hovered = tab.hover_task == Some(pi);
+    match p.block.list {
+        ListKind::Bullet => {
+            gfx.fill_circle(x, cy, 2.4, theme.text_muted);
+        }
+        ListKind::Number => {
+            if let Some(label) = &pl.prefix {
+                let (w, _) = gfx.measure_text(label, &tab.doc.default_font, pl.base_size * 0.92, false, false);
+                gfx.draw_text(
+                    label,
+                    Rect::new(pl.text_x - 10.0 - w, cy - pl.base_size * 0.62, w + 2.0, pl.base_size * 1.3),
+                    &tab.doc.default_font,
+                    pl.base_size * 0.92,
+                    false,
+                    false,
+                    theme.text_muted,
+                    0,
+                );
+            }
+        }
+        ListKind::Task => {
+            let box_r = Rect::new(pl.text_x - 25.0, cy - 8.0, 16.0, 16.0);
+            let target = p.block.checked;
+            let progress = tab
+                .checks
+                .get(&pi)
+                .map(|(t0, target_at_start)| {
+                    let pr = ((now - t0) / 0.22).clamp(0.0, 1.0) as f32;
+                    if *target_at_start {
+                        pr
+                    } else {
+                        1.0 - pr
+                    }
+                })
+                .unwrap_or(if target { 1.0 } else { 0.0 });
+            task_box(
+                gfx,
+                box_r,
+                target,
+                if target { 1.0 } else { progress },
+                theme.accent,
+                if hovered {
+                    theme.text_muted
+                } else {
+                    theme.hairline_strong
+                },
+                theme.text_on_accent,
+            );
+            hits.push(Hit {
+                rect: box_r.inset(-4.0, -4.0),
+                act: Act::TaskToggle(pi),
+                cursor: Cursor::Hand,
+            });
+            if target {
+                // Animated strike-through across every wrapped line.
+                let p01 = tab
+                    .checks
+                    .get(&pi)
+                    .map(|(t0, t)| {
+                        if *t {
+                            ((now - t0) / 0.28).clamp(0.0, 1.0) as f32
+                        } else {
+                            1.0
+                        }
+                    })
+                    .unwrap_or(1.0);
+                for r in range_rects(
+                    &tab.view,
+                    Pos::new(pi, 0),
+                    Pos::new(pi, pl.text.len()),
+                    scroll,
+                ) {
+                    let y = r.y + r.h * 0.52;
+                    let w = r.w * p01;
+                    if let Some(l) = &pl.layout {
+                        let _ = l;
+                    }
+                    gfx.fill_rect(Rect::new(r.x, y - 0.6, w, 1.2), theme.task_done.mul_alpha(0.75));
+                }
+            }
+        }
+        ListKind::None => {}
+    }
+    let _ = area;
+}
+
+pub fn draw_text(
+    gfx: &mut Gfx,
+    tab: &Tab,
+    theme: &Theme,
+    area: Rect,
+    scroll: f32,
+    hits: &mut Vec<Hit>,
+    now: f64,
+    show_caret: bool,
+) {
+    let view = &tab.view;
+    if view.paras.is_empty() {
+        return;
+    }
+    // Selection and find highlights first.
+    let (sa, sb) = tab.sel.ordered();
+    if sa != sb {
+        for r in range_rects(view, sa, sb, scroll) {
+            gfx.fill_rect(r, theme.selection);
+        }
+    }
+    if tab.find.open && !tab.find.matches.is_empty() {
+        for (i, (a, b)) in tab.find.matches.iter().enumerate() {
+            let col = if i == tab.find.current {
+                theme.find_current
+            } else {
+                theme.find_match
+            };
+            for r in range_rects(view, *a, *b, scroll) {
+                gfx.fill_rect(r, col);
+            }
+        }
+    }
+
+    let first = view
+        .paras
+        .iter()
+        .position(|p| p.y + p.height - scroll > area.y)
+        .unwrap_or(0);
+    let last = view
+        .paras
+        .iter()
+        .position(|p| p.y - scroll > area.bottom())
+        .unwrap_or(view.paras.len());
+
+    for pi in first..last.max(first + 1) {
+        if pi >= view.paras.len() {
+            break;
+        }
+        let pl = &view.paras[pi];
+        let p = &tab.doc.paras[pi];
+        if !pl.has_text && p.block.list == ListKind::None {
+            continue;
+        }
+        draw_prefix(gfx, tab, pi, pl, theme, scroll, area, hits, now);
+        // Inline highlights behind text.
+        for sp in &p.spans {
+            if let Some(h) = sp.fmt.highlight {
+                if h.3 > 0 {
+                    let a = Pos::new(pi, sp.start);
+                    let b = Pos::new(pi, sp.end);
+                    for r in range_rects(view, a, b, scroll) {
+                        gfx.fill_rect(r, h);
+                    }
+                }
+            }
+        }
+        if let Some(layout) = &pl.layout {
+            let checked = p.block.list == ListKind::Task && p.block.checked;
+            let base_color = if checked { theme.task_done } else { theme.text };
+            let brush = gfx.brush(base_color);
+            let origin = D2D_POINT_2F {
+                x: pl.text_x,
+                y: pl.y - scroll,
+            };
+            unsafe {
+                let _ = gfx.ctx.DrawTextLayout(origin, layout, &brush, D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT);
+            }
+        }
+    }
+
+    if show_caret && tab.sel.is_collapsed() {
+        let r = caret_rect(view, tab.sel.caret, scroll);
+        if r.bottom() > area.y - 4.0 && r.y < area.bottom() + 4.0 {
+            gfx.fill_rect(r, theme.caret);
+        }
+    }
+}
+
+/// Scroll offset required to keep the caret visible.
+pub fn caret_scroll(view: &EditorView, pos: Pos, scroll: f32, viewport_h: f32) -> f32 {
+    let r = caret_rect(view, pos, 0.0);
+    let top = view.top;
+    let mut s = scroll;
+    if r.y < top + s + 10.0 {
+        s = (r.y - top - 10.0).max(0.0);
+    }
+    if r.bottom() > top + s + viewport_h - 12.0 {
+        s = r.bottom() - top - viewport_h + 12.0;
+    }
+    s.max(0.0)
+}
+
+pub fn scroll_to(view: &EditorView, a: Pos, b: Pos, scroll: f32, viewport_h: f32) -> f32 {
+    let pa = if a.para < view.paras.len() {
+        view.paras[a.para].y
+    } else {
+        0.0
+    };
+    let pb = if b.para < view.paras.len() {
+        view.paras[b.para].y + view.paras[b.para].height
+    } else {
+        pa
+    };
+    let top = view.top;
+    if pa < top + scroll + 10.0 {
+        (pa - top - 10.0).max(0.0)
+    } else if pb > top + scroll + viewport_h - 16.0 {
+        pb - top - viewport_h + 16.0
+    } else {
+        scroll
+    }
+}
+
+/// Task checkbox icon used by the toolbar / menus.
+pub fn checklist_icon(g: &mut Gfx, r: Rect, c: Rgba) {
+    crate::icons::icon(g, Icon::Checklist, r, c);
+}
+
+pub fn checks_map() -> HashMap<usize, (f64, bool)> {
+    HashMap::new()
+}
+
+pub fn tf(_: bool) -> BOOL {
+    BOOL(0)
+}
