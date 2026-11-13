@@ -585,4 +585,235 @@ fn write_pdf(
                 if cp <= 0xFFFF {
                     cmap.push_str(&format!("<{gid:04X}> <{cp:04X}>\n"));
                 } else {
-                    le
+                    let v = cp - 0x10000;
+                    let hi = 0xD800 + (v >> 10);
+                    let lo = 0xDC00 + (v & 0x3FF);
+                    cmap.push_str(&format!("<{gid:04X}> <{hi:04X}{lo:04X}>\n"));
+                }
+            }
+            cmap.push_str("endbfchar\n");
+        }
+        cmap.push_str("endcmap\nCMapName currentdict /CMap defineresource pop\nend\nend\n");
+        let cmap_id = new_obj(&mut objs, stream_object("", cmap.as_bytes()));
+
+        // Font file
+        let ff_id = new_obj(&mut objs, stream_object(&format!("/Length1 {}", fe.font.data.len()), &fe.font.data));
+
+        let bbox = fe.font.bbox_1000();
+        let flags = 32 | if fe.font.italic_angle.abs() > 1.0 { 64 } else { 0 } | if fe.font.bold { 262144 } else { 0 };
+        let desc = format!(
+            "<< /Type /FontDescriptor /FontName /{base} /Flags {flags} /FontBBox [{:.0} {:.0} {:.0} {:.0}] /ItalicAngle {:.1} /Ascent {:.0} /Descent {:.0} /CapHeight {:.0} /StemV 80 /FontFile2 {ff_id} 0 R >>",
+            bbox[0], bbox[1], bbox[2], bbox[3],
+            fe.font.italic_angle,
+            fe.font.ascent_1000(),
+            fe.font.descent_1000(),
+            fe.font.cap_1000()
+        );
+        let desc_id = new_obj(&mut objs, desc.into_bytes());
+        let cid = format!(
+            "<< /Type /Font /Subtype /CIDFontType2 /BaseFont /{base} /CIDSystemInfo << /Registry (Adobe) /Ordering (Identity) /Supplement 0 >> /FontDescriptor {desc_id} 0 R /DW 1000 /W {widths} /CIDToGIDMap /Identity >>"
+        );
+        let cid_id = new_obj(&mut objs, cid.into_bytes());
+        let type0 = format!(
+            "<< /Type /Font /Subtype /Type0 /BaseFont /{base} /Encoding /Identity-H /DescendantFonts [{cid_id} 0 R] /ToUnicode {cmap_id} 0 R >>"
+        );
+        let t0 = new_obj(&mut objs, type0.into_bytes());
+        font_refs.push((fe.res.clone(), t0));
+    }
+
+    let mut font_dict = String::new();
+    for (name, id) in &font_refs {
+        font_dict.push_str(&format!("/{name} {id} 0 R "));
+    }
+
+    let mut page_ids = Vec::new();
+    for page in &em.pages {
+        let content = new_obj(&mut objs, stream_object("", page.as_bytes()));
+        let page_obj = format!(
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 {PAGE_W:.3} {PAGE_H:.3}] /Resources << /Font << {font_dict}>> /ProcSet [/PDF /Text] >> /Contents {content} 0 R >>"
+        );
+        page_ids.push(new_obj(&mut objs, page_obj.into_bytes()));
+    }
+    let kids: String = page_ids
+        .iter()
+        .map(|i| format!("{i} 0 R"))
+        .collect::<Vec<_>>()
+        .join(" ");
+    objs[1] = format!("<< /Type /Pages /Count {} /Kids [{kids}] >>", page_ids.len()).into_bytes();
+    objs[0] = b"<< /Type /Catalog /Pages 2 0 R >>".to_vec();
+
+    let info = format!(
+        "<< /Title {} /Producer (NoteRift) /Creator (NoteRift native renderer) /CreationDate (D:{}) >>",
+        pdf_text_string(title),
+        crate::json::date_string(doc.created_at.max(crate::now_unix()))
+    );
+    let info_id = new_obj(&mut objs, info.into_bytes());
+
+    // Serialise.
+    let mut out: Vec<u8> = Vec::new();
+    out.extend_from_slice(b"%PDF-1.7\n%\xE2\xE3\xCF\xD3\n");
+    let mut offsets: Vec<usize> = vec![0];
+    for (i, o) in objs.iter().enumerate() {
+        offsets.push(out.len());
+        out.extend_from_slice(format!("{} 0 obj\n", i + 1).as_bytes());
+        out.extend_from_slice(o);
+        out.extend_from_slice(b"\nendobj\n");
+    }
+    let xref = out.len();
+    out.extend_from_slice(format!("xref\n0 {}\n", objs.len() + 1).as_bytes());
+    out.extend_from_slice(b"0000000000 65535 f \n");
+    for i in 1..=objs.len() {
+        out.extend_from_slice(format!("{:010} 00000 n \n", offsets[i]).as_bytes());
+    }
+    out.extend_from_slice(
+        format!(
+            "trailer\n<< /Size {} /Root 1 0 R /Info {info_id} 0 R >>\nstartxref\n{xref}\n%%EOF\n",
+            objs.len() + 1
+        )
+        .as_bytes(),
+    );
+    Ok(out)
+}
+
+/// A PDF text string: literal syntax for ASCII (escaping `\`, `(` and `)`),
+/// UTF-16BE hex with a BOM for everything else.
+fn pdf_text_string(s: &str) -> String {
+    if s.is_ascii() {
+        let mut out = String::with_capacity(s.len() + 2);
+        out.push('(');
+        for c in s.chars() {
+            if matches!(c, '\\' | '(' | ')') {
+                out.push('\\');
+            }
+            out.push(c);
+        }
+        out.push(')');
+        out
+    } else {
+        let mut out = String::from("<FEFF");
+        for u in s.encode_utf16() {
+            out.push_str(&format!("{u:04X}"));
+        }
+        out.push('>');
+        out
+    }
+}
+
+fn stream_object(extra: &str, data: &[u8]) -> Vec<u8> {
+    let mut v: Vec<u8> = Vec::with_capacity(data.len() + 128);
+    v.extend_from_slice(format!("<< /Length {}{} >>\nstream\n", data.len(), extra).as_bytes());
+    v.extend_from_slice(data);
+    v.extend_from_slice(b"\nendstream");
+    v
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::doc::Pos;
+
+    fn sample() -> Doc {
+        let mut d = Doc::new("Segoe UI", 15.0);
+        d.insert_text(
+            Pos::new(0, 0),
+            "NoteRift exports\nMixed **formatting** text.\nBullet one\nBullet two\nNumbered\nTask open\nTask done",
+        );
+        d.paras[1].block.list = ListKind::Bullet;
+        d.paras[2].block.list = ListKind::Bullet;
+        d.paras[3].block.list = ListKind::Number;
+        d.paras[4].block.list = ListKind::Number;
+        d.paras[5].block.list = ListKind::Task;
+        d.paras[6].block.list = ListKind::Task;
+        d.paras[6].block.checked = true;
+        d.paras[0].block.indent = 0;
+        d.apply_fmt(Pos::new(1, 0), Pos::new(1, 8), &mut |f| {
+            f.bold = true;
+            f.italic = true;
+            f.color = Some(Rgba::rgb(0xC8, 0x96, 0x22));
+            f.highlight = Some(Rgba::rgba(0xE8, 0xB8, 0x4B, 0x66));
+            f.underline = true;
+        });
+        d
+    }
+
+    #[test]
+    fn produces_structurally_valid_pdf() {
+        let d = sample();
+        let bytes = export_pdf(&d).expect("pdf");
+        assert!(bytes.starts_with(b"%PDF-1.7"));
+        assert!(bytes.ends_with(b"%%EOF\n"));
+        let text = String::from_utf8_lossy(&bytes);
+        assert!(text.contains("/FontFile2"));
+        assert!(text.contains("/ToUnicode"));
+        assert!(text.contains("/Type /Page"));
+        assert!(text.contains("Identity-H"));
+        // Every xref entry must point at "<n> 0 obj" in the raw byte stream
+        // (the lossy text conversion would shift offsets around binary font data).
+        let pos = bytes
+            .windows(9)
+            .rposition(|w| w == b"startxref")
+            .expect("startxref");
+        let rest = &bytes[pos + 9..];
+        let rest = rest.strip_prefix(b"\n").unwrap_or(rest);
+        let line = rest.split(|&b| b == b'\n').next().unwrap();
+        let off: usize = std::str::from_utf8(line).unwrap().trim().parse().unwrap();
+        assert!(bytes[off..].starts_with(b"xref"));
+        let xref_block = &bytes[off..];
+        let nl = |from: &[u8]| from.iter().position(|&b| b == b'\n').map(|i| i + 1).unwrap_or(from.len());
+        let header_start = nl(xref_block);
+        let header_end = header_start + nl(&xref_block[header_start..]);
+        let header = std::str::from_utf8(&xref_block[header_start..header_end]).unwrap();
+        let count: usize = header.split_whitespace().nth(1).unwrap().parse().unwrap();
+        // Skip the object-0 free entry.
+        let mut at = header_end + nl(&xref_block[header_end..]);
+        for i in 1..count {
+            let end = at + nl(&xref_block[at..]);
+            let line = std::str::from_utf8(&xref_block[at..end]).unwrap();
+            let o: usize = line.split_whitespace().next().unwrap().parse().unwrap();
+            assert!(
+                bytes[o..].starts_with(format!("{i} 0 obj").as_bytes()),
+                "object {i} offset mismatch"
+            );
+            at = end;
+        }
+    }
+
+    #[test]
+    fn title_strings_are_escaped_and_unicode_safe() {
+        assert_eq!(pdf_text_string("plain"), "(plain)");
+        assert_eq!(pdf_text_string("a(b)c"), "(a\\(b\\)c)");
+        assert_eq!(pdf_text_string("back\\slash"), "(back\\\\slash)");
+        assert_eq!(pdf_text_string("\u{2014}"), "<FEFF2014>");
+    }
+
+    #[test]
+    fn unbreakable_word_wraps_inside_the_column() {
+        let mut book = FontBook::new();
+        let mut p = Para::new("");
+        p.text.insert(
+            0,
+            "https://example.com/a/very/long/unbroken/path/that/cannot/possibly/fit/in/the/column/at/all",
+        );
+        let chunks = chunks_for(&p, &Fmt::default(), &mut book).unwrap();
+        let max_w = 200.0f32;
+        let chunks = split_oversized(chunks, max_w, &book);
+        let lines = wrap(&chunks, max_w, &book);
+        assert!(lines.len() > 1, "the word must be broken across lines");
+        for line in &lines {
+            let w: f32 = line.iter().map(|s| width_of(s, &book)).sum();
+            assert!(w <= max_w + 0.5, "line is {w}pt wide, column is {max_w}pt");
+        }
+    }
+
+    #[test]
+    fn long_document_paginates() {
+        let mut d = Doc::new("Segoe UI", 15.0);
+        for i in 0..120 {
+            d.insert_text(Pos::new(i, 0), &format!("Line {i} with a little bit of body text to force wrapping across the column."));
+        }
+        let bytes = export_pdf(&d).unwrap();
+        let text = String::from_utf8_lossy(&bytes);
+        let pages = text.matches("/Type /Page ").count();
+        assert!(pages >= 3, "expected pagination, got {pages} pages");
+    }
+}
