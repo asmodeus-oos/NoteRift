@@ -42,4 +42,22 @@ END
     );
 
     let out = PathBuf::from(env::var("OUT_DIR").unwrap()).join("noterift.rc");
-    fs::write(&out, 
+    fs::write(&out, rc).expect("write resource script");
+
+    match embed_resource::compile(&out, embed_resource::NONE) {
+        embed_resource::CompilationResult::Ok | embed_resource::CompilationResult::NotWindows => {}
+        embed_resource::CompilationResult::NotAttempted(why)
+        | embed_resource::CompilationResult::Failed(why) => {
+            println!("cargo:warning=icon resource not embedded: {why}");
+        }
+    }
+}
+
+fn parse_version(v: &str) -> (u16, u16, u16) {
+    let mut it = v.split(['.', '-', '+']).filter_map(|p| p.parse::<u16>().ok());
+    (
+        it.next().unwrap_or(1),
+        it.next().unwrap_or(0),
+        it.next().unwrap_or(0),
+    )
+}
