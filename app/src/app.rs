@@ -2133,4 +2133,1027 @@ impl App {
     /// "18p" works the same as "18".
     fn size_char(&mut self, c: char) {
         if !(c.is_ascii_digit() || c == '.') {
-     
+            return;
+        }
+        if let Some(tf) = &mut self.size_edit {
+            if tf.value.len() >= 6 {
+                return;
+            }
+            if c == '.' && tf.value.contains('.') {
+                return;
+            }
+            tf.insert(c);
+        }
+    }
+
+    /// Apply an exact point size to the selection, or set it for the next
+    /// typed character when the caret is collapsed.
+    fn apply_size(&mut self, size: f32) {
+        let size = size.clamp(7.0, 108.0);
+        let i = self.active;
+        if self.tabs[i].sel.is_collapsed() {
+            let t = &mut self.tabs[i];
+            let mut f = t
+                .pending
+                .clone()
+                .unwrap_or_else(|| t.doc.fmt_at(t.sel.caret));
+            f.size = Some(size);
+            t.pending = Some(f);
+            t.flash = self.now;
+        } else {
+            self.begin_edit(EditKind::Format, self.now);
+            let t = &mut self.tabs[i];
+            let (a, b) = (t.sel.start(), t.sel.end());
+            t.doc.set_all_font(a, b, None, Some(size));
+            t.pending = None;
+            self.mark_edit(self.now);
+        }
+    }
+
+    fn apply_color(&mut self, c: Rgba, highlight: bool) {
+        let i = self.active;
+        if self.tabs[i].sel.is_collapsed() {
+            let t = &mut self.tabs[i];
+            let mut f = t
+                .pending
+                .clone()
+                .unwrap_or_else(|| t.doc.fmt_at(t.sel.caret));
+            if highlight {
+                f.highlight = Some(c);
+            } else {
+                f.color = Some(c);
+            }
+            t.pending = Some(f);
+            t.flash = self.now;
+        } else {
+            self.begin_edit(EditKind::Format, self.now);
+            let t = &mut self.tabs[i];
+            let (a, b) = (t.sel.start(), t.sel.end());
+            t.doc.apply_fmt(a, b, &mut |f| {
+                if highlight {
+                    f.highlight = Some(c);
+                } else {
+                    f.color = Some(c);
+                }
+            });
+            self.mark_edit(self.now);
+        }
+        self.popup = None;
+    }
+
+    fn toggle_list(&mut self, kind: ListKind) {
+        let i = self.active;
+        let t = &self.tabs[i];
+        let (a, b) = (t.sel.start(), t.sel.end());
+        let cur = t.doc.block_at(a).list;
+        let new = if cur == kind { ListKind::None } else { kind };
+        self.begin_edit(EditKind::Format, self.now);
+        let t = &mut self.tabs[i];
+        t.doc.apply_block(a, b, &mut |blk| {
+            blk.list = new;
+            if new == ListKind::Task && cur == ListKind::None {
+                blk.checked = false;
+            }
+            if new == ListKind::None {
+                blk.checked = false;
+            }
+        });
+        self.mark_edit(self.now);
+        self.popup = None;
+    }
+
+    fn indent(&mut self, delta: i32) {
+        let i = self.active;
+        let (a, b) = {
+            let t = &self.tabs[i];
+            (t.sel.start(), t.sel.end())
+        };
+        self.begin_edit(EditKind::Format, self.now);
+        let t = &mut self.tabs[i];
+        t.doc.apply_block(a, b, &mut |blk| {
+            blk.indent = (blk.indent as i32 + delta).clamp(0, 9) as u8;
+        });
+        self.mark_edit(self.now);
+    }
+
+    fn set_line_height(&mut self, lh: LineHeight) {
+        let i = self.active;
+        let (a, b) = {
+            let t = &self.tabs[i];
+            (t.sel.start(), t.sel.end())
+        };
+        self.begin_edit(EditKind::Format, self.now);
+        let t = &mut self.tabs[i];
+        t.doc.apply_block(a, b, &mut |blk| blk.line_height = lh);
+        self.mark_edit(self.now);
+        self.popup = None;
+    }
+
+    fn insert_task(&mut self) {
+        let i = self.active;
+        let pi = self.tabs[i].sel.caret.para;
+        self.begin_edit(EditKind::Other, self.now);
+        let t = &mut self.tabs[i];
+        let pos = t.doc.insert_task_para_after(pi);
+        t.sel = Sel::collapsed(pos);
+        t.checks.insert(pos.para, (self.now, false));
+        self.mark_edit(self.now);
+        self.popup = None;
+    }
+
+    fn toggle_theme(&mut self) {
+        // Whatever is on screen right now becomes the start of the fade, so a
+        // second click mid-fade reverses smoothly instead of snapping.
+        self.theme_from = self.theme.clone();
+        self.theme_to = self.theme_to.toggle();
+        self.theme_anim = 0.0;
+        win::set_dark(self.hwnd, self.theme_to.dark);
+        let _ = std::fs::write(
+            self.notes_dir.join(".theme"),
+            if self.theme_to.dark { "dark" } else { "light" },
+        );
+        self.toast(
+            if self.theme_to.dark {
+                "Dark theme"
+            } else {
+                "Light theme"
+            },
+            self.now,
+        );
+    }
+
+    /// Whether a right-click menu row applies to the current selection and
+    /// document. Disabled rows are drawn faint and swallow clicks.
+    pub fn ctx_enabled(&self, i: usize) -> bool {
+        let t = self.tab();
+        let sel = t.sel;
+        let empty_line = t
+            .doc
+            .paras
+            .get(sel.caret.para)
+            .map(|p| p.text.to_string().is_empty())
+            .unwrap_or(true);
+        match i {
+            0 => !sel.is_collapsed(),
+            1 => !sel.is_collapsed() || !empty_line,
+            2 | 3 => win::clipboard_has_text(),
+            4 => !t.undo.is_empty(),
+            5 => !t.redo.is_empty(),
+            _ => true,
+        }
+    }
+
+    /// Nested “Bullets & Numbering” rows. Rows that would do nothing are
+    /// disabled instead of silently closing the menu.
+    pub fn ctx_sub_enabled(&self, i: usize) -> bool {
+        let t = self.tab();
+        let b = t.doc.block_at(t.sel.caret);
+        match i {
+            0 => b.list != ListKind::Bullet,
+            1 => b.list != ListKind::Number,
+            2 => b.list != ListKind::None,
+            4 => b.indent > 0,
+            _ => true,
+        }
+    }
+
+    pub fn activate(&mut self, act: Act, x: f32, y: f32) {
+        match act {
+            Act::None => {}
+            Act::Min => win::minimize(self.hwnd),
+            Act::Max => win::toggle_max(self.hwnd),
+            Act::CloseWindow => win::close_window(self.hwnd),
+            Act::Tab(i) => {
+                if i < self.tabs.len() {
+                    self.active = i;
+                    self.popup = None;
+                }
+            }
+            Act::TabClose(i) => self.close_tab(i),
+            Act::TabNew => self.new_tab(),
+            Act::Bold => self.toggle_flag(|f| f.bold, |f, v| f.bold = v),
+            Act::Italic => self.toggle_flag(|f| f.italic, |f, v| f.italic = v),
+            Act::Underline => self.toggle_flag(|f| f.underline, |f, v| f.underline = v),
+            Act::Strike => self.toggle_flag(|f| f.strike, |f, v| f.strike = v),
+            Act::FontPicker => {
+                self.popup = Some(Popup::Font {
+                    search: TextField::new("Search fonts"),
+                    scroll: 0.0,
+                });
+            }
+            Act::LineHeight => self.popup = Some(Popup::LineHeight),
+            Act::TextColor => {
+                let c = self.eff_fmt().color.unwrap_or(self.theme.text);
+                let mut tf = TextField::new("#RRGGBB");
+                tf.set(&c.hex());
+                self.popup = Some(Popup::TextColor(tf));
+            }
+            Act::HighlightColor => {
+                let c = self
+                    .eff_fmt()
+                    .highlight
+                    .unwrap_or(Rgba::rgba(0xE8, 0xB8, 0x4B, 0x60));
+                let mut tf = TextField::new("#RRGGBBAA");
+                tf.set(&c.hex());
+                self.popup = Some(Popup::Highlight(tf));
+            }
+            Act::Bullet => self.toggle_list(ListKind::Bullet),
+            Act::Number => self.toggle_list(ListKind::Number),
+            Act::Task => self.toggle_list(ListKind::Task),
+            Act::IndentInc => self.indent(1),
+            Act::IndentDec => self.indent(-1),
+            Act::ThemeToggle => self.toggle_theme(),
+            Act::Search => {
+                let i = self.active;
+                let open = self.tabs[i].find.open;
+                self.tabs[i].find.open = !open;
+                self.tabs[i].find.focus = if open { None } else { Some(false) };
+                if !open {
+                    self.focus = Focus::Editor;
+                    self.refresh_find();
+                }
+            }
+            Act::Print => self.popup = Some(Popup::Print(popups::PrintState::new())),
+            Act::Save => {
+                let i = self.active;
+                let _ = self.save_tab(i, false);
+            }
+            Act::SaveAsDialog => {
+                let i = self.active;
+                let _ = self.save_as(i);
+            }
+            Act::FontSizeDec => self.nudge_size(-1.0),
+            Act::FontSizeInc => self.nudge_size(1.0),
+            Act::FontSizeField => self.begin_size_edit(),
+            Act::Export => self.popup = Some(Popup::Export),
+            Act::Copy => self.copy_plain(),
+            Act::Delete => {
+                if self.tab().dirty {
+                    self.toast("Save your changes before deleting this note", self.now);
+                } else {
+                    self.popup = Some(Popup::ConfirmDelete);
+                }
+            }
+            Act::MenuItem(i) => {
+                if !self.ctx_enabled(i) {
+                    return;
+                }
+                if let Some(a) = popups::ctx_item_action(i) {
+                    if a != Act::SubMenuOpen {
+                        self.popup = None;
+                    }
+                    self.activate(a, x, y);
+                }
+            }
+            Act::FontItem(i) => {
+                if let Some(f) = self.filtered_fonts().get(i).cloned() {
+                    self.set_font(&f);
+                }
+            }
+            Act::LineHeightItem(i) => {
+                if let Some(lh) = LineHeight::ALL.get(i) {
+                    self.set_line_height(*lh);
+                }
+            }
+            Act::SwatchText(i) => {
+                if let Some(c) = nrcore::theme::TEXT_SWATCHES.get(i) {
+                    self.apply_color(*c, false);
+                }
+            }
+            Act::SwatchHighlight(i) => {
+                if let Some(c) = nrcore::theme::HIGHLIGHT_SWATCHES.get(i) {
+                    self.apply_color(*c, true);
+                }
+            }
+            Act::HexApplyText => {
+                let v = match &self.popup {
+                    Some(Popup::TextColor(tf)) => tf.value.clone(),
+                    _ => String::new(),
+                };
+                if let Some(c) = Rgba::parse_hex(&v) {
+                    self.apply_color(c, false);
+                }
+            }
+            Act::HexApplyHighlight => {
+                let v = match &self.popup {
+                    Some(Popup::Highlight(tf)) => tf.value.clone(),
+                    _ => String::new(),
+                };
+                if let Some(c) = Rgba::parse_hex(&v) {
+                    self.apply_color(c, true);
+                }
+            }
+            Act::ExportItem(i) => self.export(i),
+            Act::ConfirmDeleteYes => self.delete_note(),
+            Act::ConfirmDeleteNo => self.popup = None,
+            Act::PrintConfirm => self.print_now(),
+            Act::PrintClose => self.popup = None,
+            Act::PrintPicker => {
+                if let Some(Popup::Print(st)) = &mut self.popup {
+                    st.picker = !st.picker;
+                }
+            }
+            Act::PrintItem(i) => {
+                if let Some(Popup::Print(st)) = &mut self.popup {
+                    if i < st.printers.len() {
+                        st.selected = i;
+                    }
+                    st.picker = false;
+                }
+            }
+            Act::PrintCopiesDec => {
+                if let Some(Popup::Print(st)) = &mut self.popup {
+                    st.copies = st.copies.saturating_sub(1).max(1);
+                }
+            }
+            Act::PrintCopiesInc => {
+                if let Some(Popup::Print(st)) = &mut self.popup {
+                    st.copies = (st.copies + 1).min(99);
+                }
+            }
+            Act::PrintRangeAll => {
+                if let Some(Popup::Print(st)) = &mut self.popup {
+                    st.current_only = false;
+                }
+            }
+            Act::PrintRangeCurrent => {
+                if let Some(Popup::Print(st)) = &mut self.popup {
+                    st.current_only = true;
+                }
+            }
+            Act::Cut => self.cut(),
+            Act::Paste => self.paste(false),
+            Act::PastePlain => self.paste(true),
+            Act::SelectAll => self.select_all(),
+            Act::Undo => self.undo(),
+            Act::Redo => self.redo(),
+            Act::InsertTask => self.insert_task(),
+            Act::SubMenuOpen => {
+                if let Some(Popup::Context { sub, .. }) = &mut self.popup {
+                    *sub = true;
+                }
+            }
+            Act::SubBullet => self.toggle_list(ListKind::Bullet),
+            Act::SubNumber => self.toggle_list(ListKind::Number),
+            Act::SubNone => self.toggle_list(ListKind::None),
+            Act::SubIndentInc => self.indent(1),
+            Act::SubIndentDec => self.indent(-1),
+            Act::FindNext => {
+                self.find_jump(1);
+                let i = self.active;
+                self.tabs[i].find.focus = None;
+            }
+            Act::FindPrev => {
+                self.find_jump(-1);
+                let i = self.active;
+                self.tabs[i].find.focus = None;
+            }
+            Act::FindReplaceOne => self.replace_one(),
+            Act::FindReplaceAll => self.replace_all(),
+            Act::FindClose => {
+                let i = self.active;
+                self.tabs[i].find.open = false;
+                self.tabs[i].find.focus = None;
+            }
+            Act::TaskToggle(pi) => {
+                let i = self.active;
+                if pi < self.tabs[i].doc.paras.len() {
+                    self.begin_edit(EditKind::Other, self.now);
+                    let t = &mut self.tabs[i];
+                    t.doc.toggle_task(pi);
+                    let now_checked = t.doc.paras[pi].block.checked;
+                    t.checks.insert(pi, (self.now, now_checked));
+                    self.mark_edit(self.now);
+                }
+            }
+            Act::FocusFindQuery => {
+                let i = self.active;
+                self.tabs[i].find.open = true;
+                self.tabs[i].find.focus = Some(false);
+                self.focus = Focus::Editor;
+                self.refresh_find();
+            }
+            Act::FocusFindReplace => {
+                let i = self.active;
+                self.tabs[i].find.open = true;
+                self.tabs[i].find.focus = Some(true);
+                self.focus = Focus::Editor;
+                self.refresh_find();
+            }
+            Act::FocusHex | Act::FocusFontSearch => {}
+            Act::Dismiss => self.popup = None,
+        }
+    }
+}
+
+// ------------------------------------------------------------------- keyboard
+
+impl App {
+    fn popup_key(&mut self, vk: u32) -> bool {
+        if matches!(&self.popup, Some(Popup::Context { .. })) {
+            match vk {
+                VK_ESCAPE => self.popup = None,
+                VK_DOWN | VK_UP => {
+                    if let Some(Popup::Context { sel, .. }) = &mut self.popup {
+                        let n = popups::CTX_ITEMS.len();
+                        *sel = if vk == VK_DOWN {
+                            (*sel + 1) % n
+                        } else {
+                            (*sel + n - 1) % n
+                        };
+                    }
+                }
+                VK_RIGHT => {
+                    if let Some(Popup::Context { sel, sub, .. }) = &mut self.popup {
+                        if *sel == popups::CTX_SUB_INDEX {
+                            *sub = true;
+                        }
+                    }
+                }
+                VK_LEFT => {
+                    if let Some(Popup::Context { sub, .. }) = &mut self.popup {
+                        *sub = false;
+                    }
+                }
+                VK_RETURN => {
+                    let action = match &self.popup {
+                        Some(Popup::Context { sel, sub, .. }) => {
+                            if *sub {
+                                match *sel {
+                                    popups::CTX_SUB_INDEX => popups::sub_item_action(0),
+                                    _ => popups::ctx_item_action(*sel),
+                                }
+                            } else {
+                                popups::ctx_item_action(*sel)
+                            }
+                        }
+                        _ => None,
+                    };
+                    if let Some(a) = action {
+                        self.popup = None;
+                        self.activate(a, 0.0, 0.0);
+                    }
+                }
+                _ => {}
+            }
+            return true;
+        }
+        if matches!(&self.popup, Some(Popup::ConfirmDelete)) {
+            match vk {
+                VK_ESCAPE => self.popup = None,
+                VK_RETURN => self.delete_note(),
+                _ => {}
+            }
+            return true;
+        }
+        if matches!(&self.popup, Some(Popup::Print(_))) {
+            match vk {
+                VK_ESCAPE => self.popup = None,
+                VK_RETURN => self.print_now(),
+                _ => {}
+            }
+            return true;
+        }
+        if matches!(&self.popup, Some(Popup::LineHeight) | Some(Popup::Export)) {
+            if vk == VK_ESCAPE {
+                self.popup = None;
+            }
+            return true;
+        }
+        if matches!(
+            &self.popup,
+            Some(Popup::TextColor(_)) | Some(Popup::Highlight(_))
+        ) {
+            match vk {
+                VK_ESCAPE => self.popup = None,
+                VK_RETURN => {
+                    let hi = matches!(&self.popup, Some(Popup::Highlight(_)));
+                    let v = match &self.popup {
+                        Some(Popup::TextColor(tf)) | Some(Popup::Highlight(tf)) => tf.value.clone(),
+                        _ => String::new(),
+                    };
+                    if let Some(c) = Rgba::parse_hex(&v) {
+                        self.apply_color(c, hi);
+                    }
+                }
+                VK_BACK => {
+                    if let Some(Popup::TextColor(tf)) | Some(Popup::Highlight(tf)) = &mut self.popup {
+                        tf.backspace();
+                    }
+                }
+                VK_LEFT => {
+                    if let Some(Popup::TextColor(tf)) | Some(Popup::Highlight(tf)) = &mut self.popup {
+                        tf.left();
+                    }
+                }
+                VK_RIGHT => {
+                    if let Some(Popup::TextColor(tf)) | Some(Popup::Highlight(tf)) = &mut self.popup {
+                        tf.right();
+                    }
+                }
+                _ => {}
+            }
+            return true;
+        }
+        if matches!(&self.popup, Some(Popup::Font { .. })) {
+            match vk {
+                VK_ESCAPE => self.popup = None,
+                VK_RETURN => {
+                    if let Some(f) = self.filtered_fonts().first().cloned() {
+                        self.set_font(&f);
+                    }
+                }
+                VK_DOWN => {
+                    if let Some(Popup::Font { scroll, .. }) = &mut self.popup {
+                        *scroll += 34.0;
+                    }
+                }
+                VK_UP => {
+                    if let Some(Popup::Font { scroll, .. }) = &mut self.popup {
+                        *scroll = (*scroll - 34.0).max(0.0);
+                    }
+                }
+                VK_BACK => {
+                    if let Some(Popup::Font { search, .. }) = &mut self.popup {
+                        search.backspace();
+                    }
+                }
+                VK_LEFT => {
+                    if let Some(Popup::Font { search, .. }) = &mut self.popup {
+                        search.left();
+                    }
+                }
+                VK_RIGHT => {
+                    if let Some(Popup::Font { search, .. }) = &mut self.popup {
+                        search.right();
+                    }
+                }
+                _ => {}
+            }
+            return true;
+        }
+        false
+    }
+
+    fn field_key(&mut self, vk: u32) {
+        let i = self.active;
+        let is_rep = self.tabs[i].find.focus == Some(true);
+        let mut jump = false;
+        let mut refresh = false;
+        {
+            let t = &mut self.tabs[i];
+            let f = if is_rep {
+                &mut t.find.replace
+            } else {
+                &mut t.find.query
+            };
+            match vk {
+                VK_ESCAPE => {
+                    t.find.open = false;
+                    t.find.focus = None;
+                }
+                VK_RETURN => {
+                    t.find.focus = None;
+                    jump = true;
+                }
+                VK_TAB => {
+                    t.find.focus = Some(!is_rep);
+                }
+                VK_BACK => {
+                    f.backspace();
+                    refresh = true;
+                }
+                VK_DELETE => {
+                    f.delete();
+                    refresh = true;
+                }
+                VK_LEFT => f.left(),
+                VK_RIGHT => f.right(),
+                VK_HOME => f.home(),
+                VK_END => f.end(),
+                _ => {}
+            }
+        }
+        if refresh && !is_rep {
+            self.refresh_find();
+            self.reveal_find_match();
+        }
+        if jump {
+            self.find_jump(1);
+        }
+    }
+
+    /// Actions that can take keyboard focus, in paint order. Used by the
+    /// chrome focus model (F6) so every button is reachable without a mouse.
+    /// Actions reachable with F6, in reading order: tabs, then the toolbar,
+    /// then the status bar. Window caption buttons are excluded — F6 is for
+    /// content, and landing on Minimize first was a bug.
+    pub fn focusable_acts(&self) -> Vec<Act> {
+        let mut cells: Vec<(f32, f32, Act)> = Vec::new();
+        for h in &self.hits {
+            if matches!(
+                h.act,
+                Act::None
+                    | Act::Dismiss
+                    | Act::Min
+                    | Act::Max
+                    | Act::CloseWindow
+                    | Act::FocusFindQuery
+                    | Act::FocusFindReplace
+                    | Act::FocusHex
+                    | Act::FocusFontSearch
+            ) {
+                continue;
+            }
+            if h.rect.w >= self.win_w - 1.0 && h.rect.h >= self.win_h - 1.0 {
+                continue;
+            }
+            if cells.iter().any(|c| c.2 == h.act) {
+                continue;
+            }
+            cells.push((h.rect.y, h.rect.x, h.act));
+        }
+        cells.sort_by(|a, b| {
+            a.0.partial_cmp(&b.0)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then(a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal))
+        });
+        cells.into_iter().map(|c| c.2).collect()
+    }
+
+    fn open_context_at_caret(&mut self) {
+        let i = self.active;
+        let r = caret_rect(&self.tabs[i].view, self.tabs[i].sel.caret, self.tabs[i].scroll);
+        self.popup = Some(Popup::Context {
+            at: (r.x + 4.0, r.bottom()),
+            sub: false,
+            sel: 0,
+        });
+    }
+
+    /// Keyboard navigation of the toolbar/tabs/caption while `Focus::Chrome`
+    /// owns the keyboard. Returns whether the key was consumed.
+    fn chrome_key(&mut self, vk: u32, shift: bool) -> bool {
+        const VK_F6: u32 = 0x75;
+        let acts = self.focusable_acts();
+        if acts.is_empty() {
+            self.focus = Focus::Editor;
+            return true;
+        }
+        let cur = self
+            .focus_act
+            .and_then(|a| acts.iter().position(|x| *x == a));
+        match vk {
+            VK_ESCAPE | VK_F6 => {
+                self.focus = Focus::Editor;
+                self.focus_act = None;
+            }
+            VK_TAB | VK_RIGHT | VK_DOWN => {
+                if shift && matches!(vk, VK_TAB) {
+                    let prev = match cur {
+                        Some(i) => (i + acts.len() - 1) % acts.len(),
+                        None => acts.len() - 1,
+                    };
+                    self.focus_act = Some(acts[prev]);
+                } else {
+                    let next = match cur {
+                        Some(i) => (i + 1) % acts.len(),
+                        None => 0,
+                    };
+                    self.focus_act = Some(acts[next]);
+                }
+            }
+            VK_LEFT | VK_UP => {
+                let prev = match cur {
+                    Some(i) => (i + acts.len() - 1) % acts.len(),
+                    None => acts.len() - 1,
+                };
+                self.focus_act = Some(acts[prev]);
+            }
+            VK_RETURN | VK_SPACE => {
+                if let Some(a) = self.focus_act.or_else(|| acts.first().copied()) {
+                    self.focus_act = Some(a);
+                    self.activate(a, 0.0, 0.0);
+                }
+            }
+            _ => {}
+        }
+        true
+    }
+
+    pub fn key(&mut self, vk: u32, ctrl: bool, shift: bool) {
+        if self.popup.is_some() && self.popup_key(vk) {
+            return;
+        }
+        // The size box owns plain keys while it is open; Ctrl shortcuts still
+        // apply the typed value first and then run as usual.
+        if self.size_edit.is_some() {
+            if !ctrl {
+                self.size_key(vk, shift);
+                return;
+            }
+            self.commit_size_edit();
+        }
+        if self.tab().find.open && self.tab().find.focus.is_some() {
+            self.focus = Focus::Editor;
+            self.field_key(vk);
+            return;
+        }
+        // Chrome focus owns plain keys, but Ctrl shortcuts stay global so
+        // Ctrl+S / Ctrl+F still work from the toolbar.
+        if self.focus == Focus::Chrome && !ctrl {
+            self.chrome_key(vk, shift);
+            return;
+        }
+        if ctrl {
+            match vk {
+                0x41 => self.select_all(),
+                0x42 => self.toggle_flag(|f| f.bold, |f, v| f.bold = v),
+                0x43 => self.copy_plain(),
+                0x45 => self.popup = Some(Popup::Export),
+                0x46 => {
+                    let i = self.active;
+                    self.tabs[i].find.open = true;
+                    self.tabs[i].find.focus = Some(false);
+                    self.focus = Focus::Editor;
+                    self.refresh_find();
+                }
+                0x49 => self.toggle_flag(|f| f.italic, |f, v| f.italic = v),
+                0x4E => self.new_tab(),
+                0x4F => self.open_note(),
+                0x50 => self.popup = Some(Popup::Print(popups::PrintState::new())),
+                0x53 => {
+                    let i = self.active;
+                    if shift {
+                        let _ = self.save_as(i);
+                    } else {
+                        let _ = self.save_tab(i, false);
+                    }
+                }
+                0x55 => self.toggle_flag(|f| f.underline, |f, v| f.underline = v),
+                0x56 => self.paste(shift),
+                0x57 => self.close_tab(self.active),
+                0x58 => self.cut(),
+                0x59 => self.redo(),
+                0x5A => {
+                    if shift {
+                        self.redo();
+                    } else {
+                        self.undo();
+                    }
+                }
+                _ => {}
+            }
+            return;
+        }
+
+        let i = self.active;
+        match vk {
+            VK_ESCAPE => {
+                let t = &mut self.tabs[i];
+                if t.find.open {
+                    t.find.open = false;
+                    t.find.focus = None;
+                }
+            }
+            VK_BACK => self.backspace(),
+            VK_DELETE => self.delete_forward(),
+            // Text keys are owned here; `char_in` deliberately ignores the
+            // control characters WM_CHAR repeats (\r, \t) so one keypress can
+            // never insert two newlines or indent twice.
+            VK_RETURN => self.insert_text("\n"),
+            VK_TAB => {
+                if shift {
+                    self.indent(-1);
+                } else {
+                    self.indent(1);
+                }
+            }
+            0x75 => {
+                // F6: move keyboard focus to the chrome, resuming at the control
+                // that had it last time.
+                let cells = self.focusable_acts();
+                let keep = self.focus_act.filter(|a| cells.contains(a));
+                self.focus = Focus::Chrome;
+                self.focus_act = keep.or_else(|| cells.first().copied());
+            }
+            0x79 if shift => {
+                // Shift+F10: open the context menu at the caret.
+                self.open_context_at_caret();
+            }
+            VK_LEFT => {
+                let t = &self.tabs[i];
+                let target = if shift {
+                    t.doc.prev_char(t.sel.caret)
+                } else if !t.sel.is_collapsed() {
+                    t.sel.start()
+                } else {
+                    t.doc.prev_char(t.sel.caret)
+                };
+                self.set_caret(target, shift);
+            }
+            VK_RIGHT => {
+                let t = &self.tabs[i];
+                let target = if shift {
+                    t.doc.next_char(t.sel.caret)
+                } else if !t.sel.is_collapsed() {
+                    t.sel.end()
+                } else {
+                    t.doc.next_char(t.sel.caret)
+                };
+                self.set_caret(target, shift);
+            }
+            VK_UP => {
+                let t = &self.tabs[i];
+                let r = caret_rect(&t.view, t.sel.caret, 0.0);
+                let target = pos_from_point(&t.view, &t.doc, r.x, (r.y - 2.0).max(0.0));
+                self.set_caret(target, shift);
+            }
+            VK_DOWN => {
+                let t = &self.tabs[i];
+                let r = caret_rect(&t.view, t.sel.caret, 0.0);
+                let target = pos_from_point(&t.view, &t.doc, r.x, r.y + r.h + 2.0);
+                self.set_caret(target, shift);
+            }
+            VK_HOME => {
+                let t = &self.tabs[i];
+                let target = if ctrl {
+                    Pos::new(0, 0)
+                } else {
+                    t.doc.home_pos(t.sel.caret)
+                };
+                self.set_caret(target, shift);
+            }
+            VK_END => {
+                let t = &self.tabs[i];
+                let target = if ctrl {
+                    t.doc.end_pos()
+                } else {
+                    t.doc.end_of_para(t.sel.caret)
+                };
+                self.set_caret(target, shift);
+            }
+            VK_PRIOR | VK_NEXT => {
+                let t = &mut self.tabs[i];
+                let max = (t.view.content_h - self.view_h).max(0.0);
+                let d = self.view_h * 0.9;
+                t.target_scroll = if vk == VK_PRIOR {
+                    (t.target_scroll - d).clamp(0.0, max)
+                } else {
+                    (t.target_scroll + d).clamp(0.0, max)
+                };
+            }
+            _ => {}
+        }
+    }
+
+    pub fn char_in(&mut self, c: char) {
+        if self.popup.is_some() {
+            self.popup_char(c);
+            return;
+        }
+        if self.size_edit.is_some() {
+            self.size_char(c);
+            return;
+        }
+        if let Some(is_rep) = self.tab().find.focus {
+            if c == '\r' || c == '\n' {
+                let i = self.active;
+                self.tabs[i].find.focus = None;
+                self.find_jump(1);
+                return;
+            }
+            if c == '\t' {
+                let i = self.active;
+                self.tabs[i].find.focus = Some(!is_rep);
+                return;
+            }
+            if c.is_control() {
+                return;
+            }
+            let i = self.active;
+            {
+                let t = &mut self.tabs[i];
+                let f = if is_rep {
+                    &mut t.find.replace
+                } else {
+                    &mut t.find.query
+                };
+                f.insert(c);
+            }
+            if !is_rep {
+                self.refresh_find();
+                self.reveal_find_match();
+            }
+            return;
+        }
+        // Text input belongs to the editor, not to a focused toolbar button.
+        if self.focus == Focus::Chrome {
+            return;
+        }
+        // Newlines and tabs are inserted by `key`; a WM_CHAR for the same
+        // keypress must not repeat them.
+        if c == '\r' || c == '\n' || c == '\t' {
+            return;
+        } else if !c.is_control() {
+            let mut buf = [0u8; 4];
+            self.insert_text(c.encode_utf8(&mut buf));
+        }
+    }
+
+    fn popup_char(&mut self, c: char) {
+        match &mut self.popup {
+            Some(Popup::Font { search, .. }) => {
+                if !c.is_control() {
+                    search.insert(c);
+                }
+            }
+            Some(Popup::TextColor(tf)) | Some(Popup::Highlight(tf)) => {
+                if crate::ui::hex_input_char(c) {
+                    tf.insert(c);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn autosave_writes_text_files_back_as_text() {
+        let mut d = Doc::new("Segoe UI", 15.0);
+        d.insert_text(Pos::new(0, 0), "plain words");
+        let mut t = Tab::new(d);
+        t.path = PathBuf::from("note.txt");
+        t.text_mode = true;
+        assert_eq!(
+            save_bytes(&t.path, &t.doc, t.text_mode),
+            b"plain words".to_vec(),
+            "a flushed note keeps the text file's format"
+        );
+    }
+
+    #[test]
+    fn extension_picks_the_writer() {
+        let mut d = Doc::new("Segoe UI", 15.0);
+        d.insert_text(Pos::new(0, 0), "hello");
+        assert_eq!(save_bytes(Path::new("a.txt"), &d, false), b"hello".to_vec());
+        assert_eq!(
+            String::from_utf8(save_bytes(Path::new("a.md"), &d, false)).unwrap(),
+            "hello\n"
+        );
+        assert_eq!(
+            save_bytes(Path::new("a.md"), &d, true),
+            b"hello".to_vec(),
+            "a note opened from Markdown is written back verbatim"
+        );
+        let json = String::from_utf8(save_bytes(Path::new("a.noterift"), &d, false)).unwrap();
+        assert!(json.starts_with('{') && json.contains("\"noterift\""));
+    }
+
+    #[test]
+    fn size_steps_from_the_selection_not_the_run_after_it() {
+        let mut d = Doc::new("Segoe UI", 15.0);
+        d.insert_text(Pos::new(0, 0), "Beta line two");
+        d.set_all_font(Pos::new(0, 0), Pos::new(0, 4), None, Some(24.0));
+
+        let sel = Sel {
+            anchor: Pos::new(0, 0),
+            caret: Pos::new(0, 4),
+        };
+        assert_eq!(edit_size(&d, sel, None), 24.0);
+
+        // The caret at the end of the selection belongs to the run that
+        // follows, which is exactly why stepping must not read it.
+        let caret = Sel::collapsed(Pos::new(0, 4));
+        assert_eq!(edit_size(&d, caret, None), 15.0);
+        let pending = Fmt {
+            size: Some(30.0),
+            ..Fmt::default()
+        };
+        assert_eq!(edit_size(&d, caret, Some(&pending)), 30.0);
+    }
+
+    #[test]
+    fn size_applies_across_word_line_and_paragraphs() {
+        let mut d = Doc::new("Segoe UI", 15.0);
+        d.insert_text(Pos::new(0, 0), "one\ntwo\nthree");
+        d.set_all_font(Pos::new(0, 1), Pos::new(2, 2), None, Some(22.0));
+        assert_eq!(d.paras[0].spans.last().unwrap().fmt.size, Some(22.0));
+        assert_eq!(d.paras[1].spans[0].fmt.size, Some(22.0));
+        assert_eq!(d.paras[2].spans[0].fmt.size, Some(22.0));
+    }
+
+    #[test]
+    fn text_import_normalises_newlines() {
+        let d = doc_from_text("Segoe UI", "# T\r\n- one\n- two\n");
+        assert_eq!(d.plain_text(), "# T\n- one\n- two\n");
+        assert_eq!(file_ext(Path::new("A.MD")), "md");
+    }
+}
