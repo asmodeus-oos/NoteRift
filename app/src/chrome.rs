@@ -216,4 +216,227 @@ pub fn tabstrip(app: &App, gfx: &mut Gfx, hits: &mut Vec<Hit>, w: f32, y: f32) -
         icons::icon(
             gfx,
             icon,
-           
+            Rect::new(r.x + 9.0, r.y + 9.0, side - 18.0, side - 18.0),
+            if hot { theme.text } else { theme.text_muted },
+        );
+        hits.push(Hit {
+            rect: r,
+            act,
+            cursor: Cursor::Hand,
+        });
+        rx -= side + gap;
+    }
+
+    y + h
+}
+
+struct Bar<'a> {
+    gfx: &'a mut Gfx,
+    theme: &'a Theme,
+    hits: &'a mut Vec<Hit>,
+    hover: Act,
+    pressed: Option<Act>,
+    x: f32,
+    y: f32,
+    h: f32,
+}
+
+impl Bar<'_> {
+    fn bg(&mut self, r: Rect, act: Act, active: bool) {
+        self.bg_state(r, act, active, false);
+    }
+
+    /// `mixed` paints the "part of the selection has this format" state, which
+    /// native rich-text editors show instead of lying about on/off.
+    fn bg_state(&mut self, r: Rect, act: Act, active: bool, mixed: bool) {
+        if active {
+            self.gfx.fill_rrect(r, 7.0, self.theme.control_active);
+            self.gfx.stroke_rrect(r, 7.0, self.theme.hairline_strong, 1.0);
+        } else if mixed {
+            self.gfx.fill_rrect(r, 7.0, self.theme.control_hover);
+            self.gfx.stroke_rrect(r, 7.0, self.theme.hairline, 1.0);
+        } else if self.pressed == Some(act) {
+            self.gfx.fill_rrect(r, 7.0, self.theme.control_pressed);
+        } else if self.hover == act {
+            self.gfx.fill_rrect(r, 7.0, self.theme.control_hover);
+        }
+    }
+
+    fn icon(&mut self, act: Act, kind: Icon, active: bool) {
+        self.icon_state(act, kind, active, false, true);
+    }
+
+    fn icon_state(&mut self, act: Act, kind: Icon, active: bool, mixed: bool, enabled: bool) {
+        let r = Rect::new(self.x, self.y, 30.0, self.h);
+        if enabled {
+            self.bg_state(r, act, active, mixed);
+        }
+        let col = if !enabled {
+            self.theme.text_faint.mul_alpha(0.45)
+        } else {
+            self.theme.text
+        };
+        icons::icon(self.gfx, kind, r.inset(6.0, 6.0), col);
+        if enabled {
+            self.hits.push(Hit {
+                rect: r,
+                act,
+                cursor: Cursor::Hand,
+            });
+        }
+        self.x += 34.0;
+    }
+
+    /// Colour control: glyph plus a bar in the colour that would be applied.
+    fn color(&mut self, act: Act, highlight: bool, active: bool, bar: Rgba) {
+        let r = Rect::new(self.x, self.y, 30.0, self.h);
+        self.bg(r, act, active);
+        let col = self.theme.text;
+        let base = if self.theme.dark {
+            Rgba::rgba(0xFF, 0xFF, 0xFF, 0x18)
+        } else {
+            Rgba::rgba(0, 0, 0, 0x10)
+        };
+        icons::color_button(self.gfx, r, highlight, col, bar, base);
+        self.hits.push(Hit {
+            rect: r,
+            act,
+            cursor: Cursor::Hand,
+        });
+        self.x += 34.0;
+    }
+
+    /// `- 15.5 +` stepper. One point per click, clamped by the caller. The
+    /// number is also a field: clicking it lets a size be typed straight into
+    /// the toolbar, with no menu in the way.
+    fn size_stepper(&mut self, size: f32, edit: Option<&TextField>, now: f64) {
+        let w = 96.0;
+        let r = Rect::new(self.x, self.y, w, self.h);
+        self.gfx.fill_rrect(r, 7.0, self.theme.sunken);
+        self.gfx
+            .stroke_rrect(r, 7.0, self.theme.hairline, 1.0);
+        let dec = Rect::new(r.x + 2.0, r.y + 2.0, 24.0, r.h - 4.0);
+        let inc = Rect::new(r.right() - 26.0, r.y + 2.0, 24.0, r.h - 4.0);
+        for (br, act, kind) in [(dec, Act::FontSizeDec, Icon::Min), (inc, Act::FontSizeInc, Icon::Plus)] {
+            let hot = self.hover == act;
+            if hot {
+                self.gfx.fill_rrect(br, 5.0, self.theme.control_hover);
+            }
+            let enabled = true;
+            let col = if !enabled {
+                self.theme.text_faint.mul_alpha(0.4)
+            } else {
+                self.theme.text
+            };
+            icons::icon(self.gfx, kind, br.inset(6.0, 6.0), col);
+            self.hits.push(Hit {
+                rect: br,
+                act,
+                cursor: Cursor::Hand,
+            });
+        }
+        let label = fmt_pt(size);
+        let value = Rect::new(dec.right(), r.y + 6.0, inc.x - dec.right(), 18.0);
+        let box_r = value.offset(0.0, -3.0).at_size(value.w, 24.0);
+        match edit {
+            Some(tf) => {
+                // Focused: the number sits in a field of its own, with the caret
+                // where typing lands.
+                self.gfx.fill_rrect(box_r, 5.0, self.theme.card);
+                self.gfx
+                    .stroke_rrect(box_r, 5.0, self.theme.accent_soft, 1.0);
+                let (tw, _) = self.gfx.measure_text(&tf.value, "Segoe UI", 12.0, false, false);
+                let tx = value.x + (value.w - tw) * 0.5;
+                self.gfx.draw_text(
+                    &tf.value,
+                    value,
+                    "Segoe UI",
+                    12.0,
+                    false,
+                    false,
+                    self.theme.text,
+                    1,
+                );
+                if (now % 1.06) < 0.55 {
+                    let head = &tf.value[..tf.cursor.min(tf.value.len())];
+                    let (cw, _) = self.gfx.measure_text(head, "Segoe UI", 12.0, false, false);
+                    self.gfx.fill_rect(
+                        Rect::new(tx + cw + 0.5, value.y, 1.2, 18.0),
+                        self.theme.caret,
+                    );
+                }
+            }
+            None => {
+                self.gfx.draw_text(
+                    &label,
+                    value,
+                    "Segoe UI",
+                    12.0,
+                    false,
+                    false,
+                    self.theme.text,
+                    1,
+                );
+            }
+        }
+        // Clicking the number types into it, so a size need not be stepped one
+        // point at a time.
+        self.hits.push(Hit {
+            rect: box_r,
+            act: Act::FontSizeField,
+            cursor: Cursor::IBeam,
+        });
+        self.x += w + 4.0;
+    }
+
+    fn font(&mut self, act: Act, label: &str, width: f32) {
+        let r = Rect::new(self.x, self.y, width, self.h);
+        self.bg(r, act, false);
+        icons::icon(
+            self.gfx,
+            Icon::FontFamily,
+            Rect::new(r.x + 3.0, r.y + 3.0, 24.0, 24.0),
+            self.theme.text,
+        );
+        let max = (r.w - 52.0).max(10.0);
+        let name = ellipsize(self.gfx, label, "Segoe UI", 12.0, max);
+        self.gfx.draw_text(
+            &name,
+            Rect::new(r.x + 29.0, r.y + 7.0, max, 18.0),
+            "Segoe UI",
+            12.0,
+            false,
+            false,
+            self.theme.text,
+            0,
+        );
+        icons::icon(
+            self.gfx,
+            Icon::ChevronDown,
+            Rect::new(r.right() - 21.0, r.y + 10.0, 13.0, 13.0),
+            self.theme.text_faint,
+        );
+        self.hits.push(Hit {
+            rect: r,
+            act,
+            cursor: Cursor::Hand,
+        });
+        self.x += width + 4.0;
+    }
+
+    fn sep(&mut self) {
+        let x = self.x + 4.0;
+        self.gfx.line(
+            x,
+            self.y - 7.0,
+            x,
+            self.y + self.h + 7.0,
+            self.theme.hairline,
+            1.0,
+        );
+        self.x += 13.0;
+    }
+}
+
+/// (on, mixed) pair for a tri-state toolbar toggle.
+fn tri(s: FlagState) -> (b
