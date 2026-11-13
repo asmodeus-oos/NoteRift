@@ -207,4 +207,231 @@ impl Gfx {
                 },
                 BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
                 BufferCount: 2,
-        
+                Scaling: DXGI_SCALING_STRETCH,
+                SwapEffect: DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL,
+                AlphaMode: DXGI_ALPHA_MODE_PREMULTIPLIED,
+                Flags: 0,
+            };
+            let swap = dxgi_factory
+                .CreateSwapChainForComposition(&device, &desc, None)
+                .map_err(|e| step("CreateSwapChainForComposition", e))?;
+            let dcomp: IDCompositionDevice =
+                DCompositionCreateDevice(&dxgi_device).map_err(|e| step("DCompositionCreateDevice", e))?;
+            let target = dcomp
+                .CreateTargetForHwnd(hwnd, true)
+                .map_err(|e| step("CreateTargetForHwnd", e))?;
+            let visual = dcomp.CreateVisual().map_err(|e| step("CreateVisual", e))?;
+            visual.SetContent(&swap).map_err(|e| step("SetContent", e))?;
+            target.SetRoot(&visual).map_err(|e| step("SetRoot", e))?;
+            dcomp.Commit().map_err(|e| step("Commit", e))?;
+
+            let mut g = Gfx {
+                factory,
+                dwrite,
+                ctx,
+                rt,
+                swap,
+                _dcomp: dcomp,
+                _target: target,
+                _visual: visual,
+                bitmap: None,
+                dpi,
+                width: px_w as f32 * 96.0 / dpi,
+                height: px_h as f32 * 96.0 / dpi,
+                pixel: (px_w.max(1), px_h.max(1)),
+                brushes: HashMap::new(),
+                round: None,
+                formats: HashMap::new(),
+                epoch: 1,
+                dbg: 0,
+            };
+            g.ctx.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
+            g.ctx.SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+            g.create_target()?;
+            Ok(g)
+        }
+    }
+
+    fn create_target(&mut self) -> WResult<()> {
+        unsafe {
+            self.ctx.SetTarget(None);
+            self.bitmap = None;
+            let surface: IDXGISurface = self.swap.GetBuffer(0)?;
+            let bmp = if let Some(b) = surface_bitmap(&self.ctx, &surface, self.dpi) {
+                b
+            } else {
+                self.ctx.CreateBitmapFromDxgiSurface(&surface, None)?
+            };
+            self.ctx.SetTarget(&bmp);
+            self.ctx.SetDpi(self.dpi, self.dpi);
+            self.bitmap = Some(bmp);
+            self.epoch += 1;
+            self.brushes.clear();
+            Ok(())
+        }
+    }
+
+    pub fn resize(&mut self, px_w: u32, px_h: u32, dpi: f32) {
+        let px_w = px_w.max(1);
+        let px_h = px_h.max(1);
+        let dpi_changed = (dpi - self.dpi).abs() > 0.5;
+        self.dpi = dpi;
+        self.width = px_w as f32 * 96.0 / dpi;
+        self.height = px_h as f32 * 96.0 / dpi;
+        if self.pixel == (px_w, px_h) && !dpi_changed && self.bitmap.is_some() {
+            return;
+        }
+        self.pixel = (px_w, px_h);
+        unsafe {
+            self.ctx.SetTarget(None);
+            self.bitmap = None;
+            if dpi_changed {
+                let _ = self.swap.ResizeBuffers(0, 0, 0, DXGI_FORMAT_UNKNOWN, DXGI_SWAP_CHAIN_FLAG(0));
+            }
+            let _ = self
+                .swap
+                .ResizeBuffers(0, px_w, px_h, DXGI_FORMAT_UNKNOWN, DXGI_SWAP_CHAIN_FLAG(0));
+        }
+        let _ = self.create_target();
+    }
+
+    pub fn begin(&mut self) {
+        unsafe {
+            self.ctx.BeginDraw();
+            let clear = D2D1_COLOR_F {
+                r: 0.0,
+                g: 0.0,
+                b: 0.0,
+                a: 0.0,
+            };
+            let _ = self.ctx.Clear(Some(&clear));
+        }
+    }
+
+    pub fn end(&mut self) {
+        unsafe {
+            let ok = self.ctx.EndDraw(None, None);
+            if let Err(e) = &ok {
+                if self.dbg < 12 {
+                    self.dbg += 1;
+                    eprintln!("gfx: EndDraw failed: {e:?}");
+                }
+                let _ = self.create_target();
+            }
+            let present = self.swap.Present(1, DXGI_PRESENT(0));
+            if present.is_err() {
+                if self.dbg < 12 {
+                    self.dbg += 1;
+                    eprintln!("gfx: Present failed: {present:?}");
+                }
+            }
+        }
+    }
+
+    pub fn brush(&mut self, c: Rgba) -> ID2D1SolidColorBrush {
+        let key = ((c.0 as u32) << 24) | ((c.1 as u32) << 16) | ((c.2 as u32) << 8) | c.3 as u32;
+        if let Some(b) = self.brushes.get(&key) {
+            return b.clone();
+        }
+        unsafe {
+            let b = self
+                .rt
+                .CreateSolidColorBrush(&cf(c), None)
+                .expect("brush");
+            self.brushes.insert(key, b.clone());
+            b
+        }
+    }
+
+    pub fn fill_rect(&mut self, r: Rect, c: Rgba) {
+        if c.3 == 0 || r.is_empty() {
+            return;
+        }
+        let b = self.brush(c);
+        unsafe {
+            let _ = self.ctx.FillRectangle(&rect_f(r), &b);
+        }
+    }
+
+    pub fn fill_rrect(&mut self, r: Rect, radius: f32, c: Rgba) {
+        if c.3 == 0 || r.is_empty() {
+            return;
+        }
+        let b = self.brush(c);
+        let rr = rrect(r, radius);
+        unsafe {
+            let _ = self.ctx.FillRoundedRectangle(&rr, &b);
+        }
+    }
+
+    pub fn stroke_rrect(&mut self, r: Rect, radius: f32, c: Rgba, width: f32) {
+        if c.3 == 0 || r.is_empty() {
+            return;
+        }
+        let b = self.brush(c);
+        let rr = rrect(r, radius);
+        unsafe {
+            let _ = self.ctx.DrawRoundedRectangle(&rr, &b, width, None);
+        }
+    }
+
+    pub fn stroke_rect(&mut self, r: Rect, c: Rgba, width: f32) {
+        if c.3 == 0 || r.is_empty() {
+            return;
+        }
+        let b = self.brush(c);
+        unsafe {
+            let _ = self.ctx.DrawRectangle(&rect_f(r), &b, width, None);
+        }
+    }
+
+    pub fn line(&mut self, x1: f32, y1: f32, x2: f32, y2: f32, c: Rgba, width: f32) {
+        if c.3 == 0 {
+            return;
+        }
+        let b = self.brush(c);
+        unsafe {
+            let _ = self.ctx.DrawLine(
+                D2D_POINT_2F { x: x1, y: y1 },
+                D2D_POINT_2F { x: x2, y: y2 },
+                &b,
+                width,
+                None,
+            );
+        }
+    }
+
+    /// Straight stroke with round ends, for marks that must not show a corner:
+    /// the close button's cross, drawn as two clean arms.
+    pub fn line_round(&mut self, x1: f32, y1: f32, x2: f32, y2: f32, c: Rgba, width: f32) {
+        if c.3 == 0 {
+            return;
+        }
+        if self.round.is_none() {
+            unsafe {
+                self.round = self
+                    .factory
+                    .CreateStrokeStyle(
+                        &D2D1_STROKE_STYLE_PROPERTIES {
+                            startCap: D2D1_CAP_STYLE_ROUND,
+                            endCap: D2D1_CAP_STYLE_ROUND,
+                            dashCap: D2D1_CAP_STYLE_ROUND,
+                            lineJoin: D2D1_LINE_JOIN_ROUND,
+                            miterLimit: 10.0,
+                            dashStyle: D2D1_DASH_STYLE_SOLID,
+                            dashOffset: 0.0,
+                        },
+                        None,
+                    )
+                    .ok();
+            }
+        }
+        let style = self.round.clone();
+        let b = self.brush(c);
+        unsafe {
+            let _ = self.ctx.DrawLine(
+                D2D_POINT_2F { x: x1, y: y1 },
+                D2D_POINT_2F { x: x2, y: y2 },
+                &b,
+                width,
+                style.as
