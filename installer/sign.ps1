@@ -31,4 +31,32 @@ if (-not $cert) {
 }
 
 $dir = Join-Path $PSScriptRoot "signing"
-New-Item -ItemType Directory -Force -Path $dir | Out-N
+New-Item -ItemType Directory -Force -Path $dir | Out-Null
+Export-Certificate -Cert $cert -FilePath (Join-Path $dir "NoteRift-SelfSigned.cer") -Force | Out-Null
+
+$signtool = $env:SIGNTOOL
+if (-not $signtool) {
+  $kits = Join-Path ${env:ProgramFiles(x86)} "Windows Kits\10\bin"
+  $signtool = Get-ChildItem $kits -Directory -ErrorAction SilentlyContinue |
+    Where-Object { Test-Path (Join-Path $_.FullName "x64\signtool.exe") } |
+    Sort-Object Name -Descending |
+    ForEach-Object { Join-Path $_.FullName "x64\signtool.exe" } |
+    Select-Object -First 1
+}
+if (-not $signtool) { throw "signtool.exe not found; set SIGNTOOL to its full path" }
+
+# Timestamp when the network allows it, then fall back to a plain signature.
+& $signtool sign /sha1 $cert.Thumbprint /fd SHA256 /td SHA256 `
+  /tr http://timestamp.digicert.com $Path | Out-Null
+if ($LASTEXITCODE -ne 0) {
+  Write-Host "timestamping unavailable, signing without a timestamp"
+  & $signtool sign /sha1 $cert.Thumbprint /fd SHA256 $Path | Out-Null
+}
+if ($LASTEXITCODE -ne 0) { throw "signing failed for $Path" }
+
+$sig = Get-AuthenticodeSignature $Path
+Write-Host ("signed {0}: {1}" -f (Split-Path $Path -Leaf), $sig.Status)
+if ($sig.Status -ne "Valid") {
+  Write-Host ("  note: {0}" -f $sig.StatusMessage)
+  Write-Host "  import installer\signing\NoteRift-SelfSigned.cer into Trusted Root to trust this build"
+}
