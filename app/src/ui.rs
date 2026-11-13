@@ -81,3 +81,97 @@ pub enum Act {
     Copy,
     Delete,
     // dropdown / popup items
+    MenuItem(usize),
+    FontItem(usize),
+    LineHeightItem(usize),
+    SwatchText(usize),
+    SwatchHighlight(usize),
+    HexApplyText,
+    HexApplyHighlight,
+    ExportItem(usize),
+    ConfirmDeleteYes,
+    ConfirmDeleteNo,
+    PrintConfirm,
+    PrintClose,
+
+    PrintPicker,
+    PrintItem(usize),
+    PrintCopiesDec,
+    PrintCopiesInc,
+    PrintRangeAll,
+    PrintRangeCurrent,
+    SaveAsDialog,
+    // context menu
+    Cut,
+    Paste,
+    PastePlain,
+    SelectAll,
+    Undo,
+    Redo,
+    InsertTask,
+    SubMenuOpen,
+    SubBullet,
+    SubNumber,
+    SubNone,
+    SubIndentInc,
+    SubIndentDec,
+    // find bar
+    FindNext,
+    FindPrev,
+    FindReplaceOne,
+    FindReplaceAll,
+    FindClose,
+    // editor
+    TaskToggle(usize),
+    // focus / overlays
+    FocusFindQuery,
+    FocusFindReplace,
+    FocusHex,
+    FocusFontSearch,
+    Dismiss,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Cursor {
+    Arrow,
+    IBeam,
+    Hand,
+}
+
+#[derive(Clone, Debug)]
+pub struct Hit {
+    pub rect: Rect,
+    pub act: Act,
+    pub cursor: Cursor,
+}
+
+/// Single-line text field used by find, hex colour and font search inputs.
+#[derive(Clone, Debug, Default)]
+pub struct TextField {
+    pub value: String,
+    pub cursor: usize,
+    pub placeholder: &'static str,
+    pub max_chars: usize,
+    /// Set when the field opens holding a value the user is expected to replace
+    /// (the size box seeds itself with the current size): the first typed
+    /// character clears the field, as if the text were selected.
+    pub replace_on_type: bool,
+}
+
+impl TextField {
+    pub fn new(placeholder: &'static str) -> Self {
+        Self {
+            value: String::new(),
+            cursor: 0,
+            placeholder,
+            max_chars: 512,
+            replace_on_type: false,
+        }
+    }
+    pub fn set(&mut self, v: &str) {
+        self.value = v.to_string();
+        self.cursor = self.value.len();
+    }
+    pub fn clear(&mut self) {
+        self.value.clear();
+        se
