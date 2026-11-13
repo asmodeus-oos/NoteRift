@@ -434,4 +434,264 @@ impl Gfx {
                 D2D_POINT_2F { x: x2, y: y2 },
                 &b,
                 width,
-                style.as
+                style.as_ref(),
+            );
+        }
+    }
+
+    pub fn fill_circle(&mut self, cx: f32, cy: f32, radius: f32, c: Rgba) {
+        let b = self.brush(c);
+        let e = D2D1_ELLIPSE {
+            point: D2D_POINT_2F { x: cx, y: cy },
+            radiusX: radius,
+            radiusY: radius,
+        };
+        unsafe {
+            let _ = self.ctx.FillEllipse(&e, &b);
+        }
+    }
+
+    /// Stroked circle with the given line width (the share mark's nodes).
+    pub fn ring(&mut self, cx: f32, cy: f32, radius: f32, c: Rgba, width: f32) {
+        if c.3 == 0 || radius <= 0.0 {
+            return;
+        }
+        let b = self.brush(c);
+        let e = D2D1_ELLIPSE {
+            point: D2D_POINT_2F { x: cx, y: cy },
+            radiusX: radius,
+            radiusY: radius,
+        };
+        unsafe {
+            let _ = self.ctx.DrawEllipse(&e, &b, width, None);
+        }
+    }
+
+    pub fn clip(&mut self, r: Rect) {
+        unsafe {
+            let _ = self
+                .ctx
+                .PushAxisAlignedClip(&rect_f(r), D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+        }
+    }
+
+    pub fn unclip(&mut self) {
+        unsafe {
+            self.ctx.PopAxisAlignedClip();
+        }
+    }
+
+    pub fn text_format(
+        &mut self,
+        family: &str,
+        size: f32,
+        bold: bool,
+        italic: bool,
+        wrap: bool,
+        align: u8,
+    ) -> IDWriteTextFormat {
+        let key = FormatKey {
+            family: family.to_string(),
+            size10: (size * 10.0).round() as i32,
+            bold,
+            italic,
+            wrap,
+            align,
+        };
+        if let Some(f) = self.formats.get(&key) {
+            return f.clone();
+        }
+        unsafe {
+            let fam = windows::core::HSTRING::from(family);
+            let f = self
+                .dwrite
+                .CreateTextFormat(
+                    &fam,
+                    None,
+                    if bold {
+                        DWRITE_FONT_WEIGHT_BOLD
+                    } else {
+                        DWRITE_FONT_WEIGHT_NORMAL
+                    },
+                    if italic {
+                        DWRITE_FONT_STYLE_ITALIC
+                    } else {
+                        DWRITE_FONT_STYLE_NORMAL
+                    },
+                    DWRITE_FONT_STRETCH_NORMAL,
+                    size.max(1.0),
+                    &windows::core::HSTRING::new(),
+                )
+                .expect("text format");
+            let _ = f.SetWordWrapping(if wrap {
+                DWRITE_WORD_WRAPPING_WRAP
+            } else {
+                DWRITE_WORD_WRAPPING_NO_WRAP
+            });
+            let _ = f.SetTextAlignment(match align {
+                1 => DWRITE_TEXT_ALIGNMENT_CENTER,
+                2 => DWRITE_TEXT_ALIGNMENT_TRAILING,
+                _ => DWRITE_TEXT_ALIGNMENT_LEADING,
+            });
+            let _ = f.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR);
+            self.formats.insert(key, f.clone());
+            f
+        }
+    }
+
+    pub fn draw_text(
+        &mut self,
+        text: &str,
+        r: Rect,
+        family: &str,
+        size: f32,
+        bold: bool,
+        italic: bool,
+        color: Rgba,
+        align: u8,
+    ) {
+        if text.is_empty() || color.3 == 0 || r.is_empty() {
+            return;
+        }
+        let fmt = self.text_format(family, size, bold, italic, false, align);
+        let brush = self.brush(color);
+        let utf16: Vec<u16> = text.encode_utf16().collect();
+        unsafe {
+            let _ = self.ctx.DrawText(
+                &utf16,
+                &fmt,
+                &rect_f(r),
+                &brush,
+                D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                DWRITE_MEASURING_MODE_NATURAL,
+            );
+        }
+    }
+
+    pub fn draw_text_wrapped(
+        &mut self,
+        text: &str,
+        r: Rect,
+        family: &str,
+        size: f32,
+        bold: bool,
+        italic: bool,
+        color: Rgba,
+    ) {
+        if text.is_empty() || color.3 == 0 || r.is_empty() {
+            return;
+        }
+        let fmt = self.text_format(family, size, bold, italic, true, 0);
+        let brush = self.brush(color);
+        let utf16: Vec<u16> = text.encode_utf16().collect();
+        unsafe {
+            let _ = self.ctx.DrawText(
+                &utf16,
+                &fmt,
+                &rect_f(r),
+                &brush,
+                D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                DWRITE_MEASURING_MODE_NATURAL,
+            );
+        }
+    }
+
+    /// Width/height of a single line of text.
+    pub fn measure_text(
+        &mut self,
+        text: &str,
+        family: &str,
+        size: f32,
+        bold: bool,
+        italic: bool,
+    ) -> (f32, f32) {
+        if text.is_empty() {
+            return (0.0, size * 1.3);
+        }
+        let fmt = self.text_format(family, size, bold, italic, false, 0);
+        let utf16: Vec<u16> = text.encode_utf16().collect();
+        unsafe {
+            match self.dwrite.CreateTextLayout(&utf16, &fmt, 100000.0, 100000.0) {
+                Ok(l) => {
+                    let mut m = DWRITE_TEXT_METRICS::default();
+                    if l.GetMetrics(&mut m).is_ok() {
+                        (m.widthIncludingTrailingWhitespace, m.height)
+                    } else {
+                        (text.len() as f32 * size * 0.5, size * 1.3)
+                    }
+                }
+                Err(_) => (text.len() as f32 * size * 0.5, size * 1.3),
+            }
+        }
+    }
+
+    pub fn system_families(&self) -> Vec<String> {
+        unsafe {
+            let mut coll: Option<IDWriteFontCollection> = None;
+            if self
+                .dwrite
+                .GetSystemFontCollection(&mut coll, BOOL(0))
+                .is_err()
+            {
+                return default_families();
+            }
+            let Some(coll) = coll else {
+                return default_families();
+            };
+            let n = coll.GetFontFamilyCount();
+            let mut v = Vec::with_capacity(n as usize);
+            for i in 0..n {
+                let Ok(fam) = coll.GetFontFamily(i) else {
+                    continue;
+                };
+                let Ok(names) = fam.GetFamilyNames() else {
+                    continue;
+                };
+                let Ok(len) = names.GetStringLength(0) else {
+                    continue;
+                };
+                let mut buf = vec![0u16; len as usize + 1];
+                if names.GetString(0, &mut buf).is_ok() {
+                    let s = String::from_utf16_lossy(&buf[..len as usize]);
+                    if !s.is_empty() && !s.starts_with('@') {
+                        v.push(s);
+                    }
+                }
+            }
+            v.sort_by(|a, b| a.to_lowercase().cmp(&b.to_lowercase()));
+            v.dedup();
+            if v.is_empty() {
+                default_families()
+            } else {
+                v
+            }
+        }
+    }
+
+    pub fn create_solid(&mut self, c: Rgba) -> Option<ID2D1SolidColorBrush> {
+        unsafe { self.rt.CreateSolidColorBrush(&cf(c), None).ok() }
+    }
+}
+
+pub fn default_families() -> Vec<String> {
+    [
+        "Segoe UI Variable Text",
+        "Segoe UI",
+        "Calibri",
+        "Cambria",
+        "Candara",
+        "Consolas",
+        "Constantia",
+        "Corbel",
+        "Courier New",
+        "Georgia",
+        "Segoe UI Variable Display",
+        "Tahoma",
+        "Times New Roman",
+        "Trebuchet MS",
+        "Verdana",
+    ]
+    .iter()
+    .map(|s| s.to_string())
+    .collect()
+}
