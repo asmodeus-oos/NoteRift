@@ -84,4 +84,68 @@ impl Theme {
     pub fn dark() -> Self {
         Theme {
             dark: true,
-         
+            chrome_tint: Rgba::rgb(0x1E, 0x1E, 0x1E),
+            mica_tint: Rgba::rgba(0x1C, 0x1C, 0x1C, 0x9A),
+            window_bg: Rgba::rgb(0x20, 0x20, 0x20),
+            card: Rgba::rgb(0x26, 0x26, 0x26),
+            card_border: Rgba::rgba(0xFF, 0xFF, 0xFF, 0x10),
+            raised: Rgba::rgba(0x2E, 0x2E, 0x2E, 0xFA),
+            raised_border: Rgba::rgba(0xFF, 0xFF, 0xFF, 0x1C),
+            sunken: Rgba::rgba(0, 0, 0, 0x30),
+            control_hover: Rgba::rgba(0xFF, 0xFF, 0xFF, 0x0C),
+            control_pressed: Rgba::rgba(0xFF, 0xFF, 0xFF, 0x18),
+            control_active: Rgba::rgba(0xFF, 0xFF, 0xFF, 0x14),
+            text: Rgba::rgb(0xF0, 0xF0, 0xF0),
+            text_muted: Rgba::rgb(0xA2, 0xA2, 0xA2),
+            // ≥4.5:1 against the dark card and window backgrounds.
+            text_faint: Rgba::rgb(0x9A, 0x9A, 0x9A),
+            text_on_accent: Rgba::rgb(0x14, 0x14, 0x14),
+            hairline: Rgba::rgba(0xFF, 0xFF, 0xFF, 0x12),
+            hairline_strong: Rgba::rgba(0xFF, 0xFF, 0xFF, 0x26),
+            accent: Rgba::rgb(0xF0, 0xF0, 0xF0),
+            accent_soft: Rgba::rgba(0xFF, 0xFF, 0xFF, 0x44),
+            accent_strong: Rgba::rgb(0xFF, 0xFF, 0xFF),
+            caret: Rgba::rgb(0xF0, 0xF0, 0xF0),
+            selection: Rgba::rgba(0xFF, 0xFF, 0xFF, 0x1E),
+            find_match: Rgba::rgba(0xFF, 0xFF, 0xFF, 0x14),
+            find_current: Rgba::rgba(0xFF, 0xFF, 0xFF, 0x36),
+            scrollbar: Rgba::rgba(0xFF, 0xFF, 0xFF, 0x24),
+            scrollbar_hover: Rgba::rgba(0xFF, 0xFF, 0xFF, 0x44),
+            shadow: Rgba::rgba(0, 0, 0, 0x66),
+            danger: Rgba::rgb(0xC4, 0x2B, 0x1C),
+            task_done: Rgba::rgb(0x7A, 0x7A, 0x7A),
+        }
+    }
+
+    pub fn toggle(&self) -> Self {
+        if self.dark {
+            Theme::light()
+        } else {
+            Theme::dark()
+        }
+    }
+
+    /// One frame of the light/dark cross-fade: every token moved `t` of the way
+    /// from `self` to `to`. `dark` follows the destination so shell bits that
+    /// can only be on or off (sun/moon, DWM backdrop) switch once, up front.
+    pub fn lerp(&self, to: &Theme, t: f32) -> Theme {
+        let t = t.clamp(0.0, 1.0);
+        let m = |a: Rgba, b: Rgba| a.mix(b, t);
+        Theme {
+            dark: to.dark,
+            chrome_tint: m(self.chrome_tint, to.chrome_tint),
+            mica_tint: m(self.mica_tint, to.mica_tint),
+            window_bg: m(self.window_bg, to.window_bg),
+            card: m(self.card, to.card),
+            card_border: m(self.card_border, to.card_border),
+            raised: m(self.raised, to.raised),
+            raised_border: m(self.raised_border, to.raised_border),
+            sunken: m(self.sunken, to.sunken),
+            control_hover: m(self.control_hover, to.control_hover),
+            control_pressed: m(self.control_pressed, to.control_pressed),
+            control_active: m(self.control_active, to.control_active),
+            text: m(self.text, to.text),
+            text_muted: m(self.text_muted, to.text_muted),
+            text_faint: m(self.text_faint, to.text_faint),
+            text_on_accent: m(self.text_on_accent, to.text_on_accent),
+            hairline: m
