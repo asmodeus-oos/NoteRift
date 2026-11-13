@@ -250,4 +250,236 @@ fn build_layout(
         let fam = r.fmt.font.clone().unwrap_or_else(|| family.clone());
         let size = r.fmt.size.unwrap_or(base_size);
         unsafe {
-            let _ = layout.SetFontFamilyName(&windows::core::
+            let _ = layout.SetFontFamilyName(&windows::core::HSTRING::from(fam), range);
+            let _ = layout.SetFontWeight(
+                if r.fmt.bold {
+                    DWRITE_FONT_WEIGHT_BOLD
+                } else {
+                    DWRITE_FONT_WEIGHT_NORMAL
+                },
+                range,
+            );
+            let _ = layout.SetFontStyle(
+                if r.fmt.italic {
+                    DWRITE_FONT_STYLE_ITALIC
+                } else {
+                    DWRITE_FONT_STYLE_NORMAL
+                },
+                range,
+            );
+            let _ = layout.SetFontSize(size, range);
+            let _ = layout.SetUnderline(BOOL(if r.fmt.underline { 1 } else { 0 }), range);
+            let _ = layout.SetStrikethrough(BOOL(if r.fmt.strike { 1 } else { 0 }), range);
+            if let Some(c) = r.fmt.color {
+                if let Some(b) = gfx.create_solid(c) {
+                    if let Ok(u) = b.cast::<IUnknown>() {
+                        let _ = layout.SetDrawingEffect(&u, range);
+                    }
+                }
+            }
+        }
+    }
+    let mut height = lh;
+    unsafe {
+        let mut m = DWRITE_TEXT_METRICS::default();
+        if layout.GetMetrics(&mut m).is_ok() {
+            height = m.height.max(lh);
+        }
+    }
+    let _ = theme;
+    ParaLayout {
+        layout: Some(layout),
+        text,
+        key,
+        height,
+        y: 0.0,
+        text_x,
+        width: avail,
+        base_size,
+        prefix: None,
+        has_text: true,
+    }
+}
+
+fn u16_from_byte(text: &str, off: usize) -> u32 {
+    let off = off.min(text.len());
+    let mut o = off;
+    while o > 0 && !text.is_char_boundary(o) {
+        o -= 1;
+    }
+    text[..o].encode_utf16().count() as u32
+}
+
+fn byte_from_u16(text: &str, u16pos: u32) -> usize {
+    let mut acc: u32 = 0;
+    for (b, c) in text.char_indices() {
+        let n = c.len_utf16() as u32;
+        if acc + n > u16pos {
+            return b;
+        }
+        acc += n;
+        if acc >= u16pos {
+            return b + c.len_utf8();
+        }
+    }
+    text.len()
+}
+
+/// Top-left of the ink for a paragraph, in document coordinates.
+pub fn para_origin(pl: &ParaLayout) -> (f32, f32) {
+    (pl.text_x, pl.y)
+}
+
+pub fn pos_from_point(view: &EditorView, doc: &Doc, x: f32, y: f32) -> Pos {
+    if view.paras.is_empty() {
+        return Pos::default();
+    }
+    let mut pi = view.paras.len() - 1;
+    for (i, pl) in view.paras.iter().enumerate() {
+        if y < pl.y + pl.height {
+            pi = i;
+            break;
+        }
+    }
+    let pl = &view.paras[pi];
+    let Some(layout) = &pl.layout else {
+        return Pos::new(pi, 0);
+    };
+    let lx = x - pl.text_x;
+    let ly = y - pl.y;
+    let mut trailing = BOOL(0);
+    let mut inside = BOOL(0);
+    let mut m = DWRITE_HIT_TEST_METRICS::default();
+    unsafe {
+        if layout
+            .HitTestPoint(lx, ly, &mut trailing, &mut inside, &mut m)
+            .is_err()
+        {
+            return Pos::new(pi, 0);
+        }
+    }
+    let mut u = m.textPosition;
+    if trailing.as_bool() {
+        u += m.length;
+    }
+    let off = byte_from_u16(&pl.text, u);
+    let _ = doc;
+    Pos::new(pi, off)
+}
+
+pub fn caret_rect(view: &EditorView, pos: Pos, scroll: f32) -> Rect {
+    if view.paras.is_empty() {
+        return Rect::new(0.0, -scroll, 1.5, 18.0);
+    }
+    let pi = pos.para.min(view.paras.len() - 1);
+    let pl = &view.paras[pi];
+    let Some(layout) = &pl.layout else {
+        return Rect::new(
+            pl.text_x,
+            pl.y - scroll,
+            1.6,
+            line_h(pl.base_size, 1.0),
+        );
+    };
+    let u = u16_from_byte(&pl.text, pos.off);
+    let mut x = 0.0f32;
+    let mut y = 0.0f32;
+    let mut m = DWRITE_HIT_TEST_METRICS::default();
+    unsafe {
+        let _ = layout.HitTestTextPosition(u, BOOL(0), &mut x, &mut y, &mut m);
+    }
+    Rect::new(pl.text_x + x, pl.y - scroll + y, 1.6, m.height.max(10.0))
+}
+
+pub fn range_rects(view: &EditorView, a: Pos, b: Pos, scroll: f32) -> Vec<Rect> {
+    let mut out = Vec::new();
+    if view.paras.is_empty() || a >= b {
+        return out;
+    }
+    for pi in a.para..=b.para.min(view.paras.len() - 1) {
+        let pl = &view.paras[pi];
+        let Some(layout) = &pl.layout else {
+            let h = line_h(pl.base_size, 1.0);
+            // An empty paragraph has no DirectWrite layout. A 3 px caret-width
+            // rect made blank lines inside a selection look like gaps; cover
+            // the text column instead.
+            let w = if pl.text.is_empty() {
+                pl.width.max(24.0)
+            } else {
+                3.0
+            };
+            out.push(Rect::new(pl.text_x, pl.y - scroll, w, h));
+            continue;
+        };
+        let start = if pi == a.para { a.off } else { 0 };
+        let end = if pi == b.para { b.off } else { pl.text.len() };
+        let u0 = u16_from_byte(&pl.text, start);
+        let u1 = u16_from_byte(&pl.text, end);
+        if u1 <= u0 {
+            let h = pl.height.min(line_h(pl.base_size, 1.0));
+            out.push(Rect::new(pl.text_x, pl.y - scroll, 3.0, h));
+            continue;
+        }
+        // DirectWrite reports `E_NOT_SUFFICIENT_BUFFER` plus the required count
+        // when the buffer is too small — it does NOT accept a null metrics
+        // pointer for a count query. Grow the buffer until it fits; a wrapped
+        // paragraph can produce more fragments than any fixed-size buffer holds.
+        let mut metrics: Vec<DWRITE_HIT_TEST_METRICS> =
+            vec![DWRITE_HIT_TEST_METRICS::default(); 32];
+        let mut count = 0u32;
+        unsafe {
+            loop {
+                count = 0;
+                let hr = layout.HitTestTextRange(
+                    u0,
+                    u1 - u0,
+                    0.0,
+                    0.0,
+                    Some(&mut metrics),
+                    &mut count,
+                );
+                if hr.is_ok() {
+                    break;
+                }
+                let needed = count as usize;
+                if needed <= metrics.len() || metrics.len() >= 8192 {
+                    count = 0;
+                    break;
+                }
+                metrics = vec![DWRITE_HIT_TEST_METRICS::default(); needed];
+            }
+            for m in metrics.iter().take(count as usize) {
+                out.push(Rect::new(
+                    pl.text_x + m.left,
+                    pl.y - scroll + m.top,
+                    m.width.max(1.5),
+                    m.height,
+                ));
+            }
+            if pi < b.para && count > 0 {
+                let m = &metrics[(count as usize) - 1];
+                out.push(Rect::new(
+                    pl.text_x + m.left + m.width,
+                    pl.y - scroll + m.top,
+                    4.0,
+                    m.height,
+                ));
+            }
+        }
+    }
+    out
+}
+
+fn draw_prefix(
+    gfx: &mut Gfx,
+    tab: &Tab,
+    pi: usize,
+    pl: &ParaLayout,
+    theme: &Theme,
+    scroll: f32,
+    area: Rect,
+    hits: &mut Vec<Hit>,
+    now: f64,
+) {
+    let p = &tab.doc.paras[pi];
+    if !p.block.list
