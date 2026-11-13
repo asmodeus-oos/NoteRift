@@ -4,4 +4,5 @@
 *.wixobj
 *.wixpdb
 
-# Vendored WiX toolc
+# Vendored WiX toolchain and local build logs
+/_setup/
