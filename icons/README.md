@@ -65,4 +65,31 @@ Two separate things need the icon, and they're wired differently:
    `.desktop` file, matched by app-id/`WM_CLASS`. Install the icon into the
    standard theme path and reference it by name:
    ```
-   
+   /usr/share/icons/hicolor/256x256/apps/renote.png   (and the other sizes)
+   /usr/share/applications/renote.desktop:
+       Icon=renote
+       StartupWMClass=renote   # must match the app-id your window sets
+   ```
+   Pick the biggest size you ship (`512` or `256`) for the hicolor install —
+   GNOME downsamples for the dock itself.
+
+2. **In-window titlebar icon** — only relevant if you're on X11 or using a
+   GTK-based window (client-side decorations on GNOME Wayland generally don't
+   show a per-window icon at all, so don't spend time chasing this on stock
+   Ubuntu). If you do want it: `winit`'s `set_window_icon` works on X11 the
+   same way as the Windows snippet above; with `gtk-rs` it's
+   `window.set_icon_from_file("assets/renote-32.png")`.
+
+3. **Header-bar / in-app button icon** — this is where `renote-symbolic.svg`
+   belongs (e.g. a "new note" or "toggle sidebar" button next to the title).
+   Either load it directly by path in your UI code, or install it as
+   `/usr/share/icons/hicolor/scalable/apps/renote-symbolic.svg` so GTK's icon
+   theme lookup (`Gtk::IconTheme::lookup_icon("renote-symbolic", ...)`) finds
+   it and recolors it to match the theme automatically.
+
+## Regenerating at other sizes
+
+```bash
+rsvg-convert -w 44 -h 44 renote-icon-small.svg -o renote-44.png
+```
+Swap in `renote-icon.svg` for anything 64px+.
