@@ -16,4 +16,12 @@ pub use doc::{Block, Doc, Fmt, LineHeight, ListKind, Para, Pos, Sel, Span};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 pub fn now_unix() -> i64 {
-    SystemTime::n
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+pub const FILE_EXT: &str = "noterift";
+/// Extension used by pre-rebrand documents.
+pub const LEGACY_FILE_EXT: &str = "micanote";
