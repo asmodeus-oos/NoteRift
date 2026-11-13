@@ -374,4 +374,372 @@ impl IRawElementProviderSimple_Impl for DocProvider_Impl {
             VARIANT::from("NoteRift")
         } else if propertyid == UIA_IsEnabledPropertyId
             || propertyid == UIA_IsControlElementPropertyId
-            || propertyid == UIA_IsContentEleme
+            || propertyid == UIA_IsContentElementPropertyId
+            || propertyid == UIA_IsKeyboardFocusablePropertyId
+        {
+            VARIANT::from(true)
+        } else if propertyid == UIA_HasKeyboardFocusPropertyId {
+            VARIANT::from(snap.text_focused)
+        } else {
+            VARIANT::default()
+        };
+        Ok(v)
+    }
+
+    fn HostRawElementProvider(&self) -> windows::core::Result<IRawElementProviderSimple> {
+        // This is not a host provider, but UIA still asks for the host's own
+        // provider; returning it keeps the HWND fragment available.
+        unsafe { UiaHostProviderFromHwnd(self.model.hwnd) }
+    }
+}
+
+impl IRawElementProviderFragment_Impl for DocProvider_Impl {
+    fn Navigate(
+        &self,
+        direction: NavigateDirection,
+    ) -> windows::core::Result<IRawElementProviderFragment> {
+        let snap = self.model.snapshot();
+        if direction == NavigateDirection_FirstChild || direction == NavigateDirection_LastChild {
+            let index = if direction == NavigateDirection_FirstChild {
+                0
+            } else {
+                snap.buttons.len().saturating_sub(1)
+            };
+            if let Some(s) = button_at(&self.model, index) {
+                return Ok(s.cast().unwrap());
+            }
+        }
+        Err(Error::from_hresult(E_INVALIDARG))
+    }
+
+    fn GetRuntimeId(&self) -> windows::core::Result<*mut SAFEARRAY> {
+        Ok(unsafe { i4_array(&[3, 1]) })
+    }
+
+    fn BoundingRectangle(&self) -> windows::core::Result<UiaRect> {
+        Ok(window_rect(self.model.hwnd))
+    }
+
+    fn GetEmbeddedFragmentRoots(&self) -> windows::core::Result<*mut SAFEARRAY> {
+        Ok(unsafe { unknown_array(&[]) })
+    }
+
+    fn SetFocus(&self) -> windows::core::Result<()> {
+        self.model.post(UIA_FOCUS_DOCUMENT, 0);
+        Ok(())
+    }
+
+    fn FragmentRoot(&self) -> windows::core::Result<IRawElementProviderFragmentRoot> {
+        Ok(root_of(self))
+    }
+}
+
+impl IRawElementProviderFragmentRoot_Impl for DocProvider_Impl {
+    fn ElementProviderFromPoint(
+        &self,
+        x: f64,
+        y: f64,
+    ) -> windows::core::Result<IRawElementProviderFragment> {
+        let snap = self.model.snapshot();
+        let scale = dpi_scale(self.model.hwnd);
+        let (wx, wy) = window_origin(self.model.hwnd);
+        for (i, b) in snap.buttons.iter().enumerate() {
+            let (bx, by, bw, bh) = b.rect;
+            let left = wx + bx as f64 * scale;
+            let top = wy + by as f64 * scale;
+            if x >= left && x < left + bw as f64 * scale && y >= top && y < top + bh as f64 * scale
+            {
+                if let Some(s) = button_at(&self.model, i) {
+                    return Ok(s.cast().unwrap());
+                }
+            }
+        }
+        Ok(fragment_of(self))
+    }
+
+    fn GetFocus(&self) -> windows::core::Result<IRawElementProviderFragment> {
+        let snap = self.model.snapshot();
+        if let Some(i) = snap.focus_button {
+            if let Some(s) = button_at(&self.model, i) {
+                return Ok(s.cast().unwrap());
+            }
+        }
+        Ok(fragment_of(self))
+    }
+}
+
+impl ITextProvider_Impl for DocProvider_Impl {
+    fn GetSelection(&self) -> windows::core::Result<*mut SAFEARRAY> {
+        let snap = self.model.snapshot();
+        let range = range_of(&self.model, simple_of(self), snap.sel.0, snap.sel.1);
+        Ok(unsafe { unknown_array(&[range.cast::<IUnknown>().unwrap()]) })
+    }
+
+    fn GetVisibleRanges(&self) -> windows::core::Result<*mut SAFEARRAY> {
+        let snap = self.model.snapshot();
+        let len = utf16_len(&snap.text);
+        let range = range_of(&self.model, simple_of(self), 0, len);
+        Ok(unsafe { unknown_array(&[range.cast::<IUnknown>().unwrap()]) })
+    }
+
+    fn RangeFromChild(
+        &self,
+        _childelement: Option<&IRawElementProviderSimple>,
+    ) -> windows::core::Result<ITextRangeProvider> {
+        Err(Error::from_hresult(E_INVALIDARG))
+    }
+
+    fn RangeFromPoint(&self, _point: &UiaPoint) -> windows::core::Result<ITextRangeProvider> {
+        let snap = self.model.snapshot();
+        Ok(range_of(&self.model, simple_of(self), snap.sel.0, snap.sel.1))
+    }
+
+    fn DocumentRange(&self) -> windows::core::Result<ITextRangeProvider> {
+        let snap = self.model.snapshot();
+        let len = utf16_len(&snap.text);
+        Ok(range_of(&self.model, simple_of(self), 0, len))
+    }
+
+    fn SupportedTextSelection(&self) -> windows::core::Result<SupportedTextSelection> {
+        Ok(SupportedTextSelection_Single)
+    }
+}
+
+// --------------------------------------------------------------------- buttons
+
+#[windows::core::implement(IRawElementProviderSimple, IRawElementProviderFragment, IInvokeProvider)]
+pub struct ButtonProvider {
+    model: Arc<UiaModel>,
+    index: usize,
+    /// Captured when the element is created, so a toolbar that gains or loses
+    /// buttons (Undo appearing after the first edit) cannot make a stale
+    /// element invoke its neighbour.
+    key: usize,
+}
+
+impl ButtonProvider {
+    fn new(model: Arc<UiaModel>, index: usize) -> Self {
+        let key = model
+            .snapshot()
+            .buttons
+            .get(index)
+            .map(|b| b.key)
+            .unwrap_or(0);
+        Self { model, index, key }
+    }
+}
+
+impl ButtonProvider {
+    fn doc(&self) -> IRawElementProviderSimple {
+        DocProvider {
+            model: self.model.clone(),
+        }
+        .into()
+    }
+
+    fn name(&self) -> String {
+        self.model
+            .snapshot()
+            .buttons
+            .get(self.index)
+            .map(|b| b.name.clone())
+            .unwrap_or_default()
+    }
+}
+
+impl IRawElementProviderSimple_Impl for ButtonProvider_Impl {
+    fn ProviderOptions(&self) -> windows::core::Result<ProviderOptions> {
+        Ok(ProviderOptions_ServerSideProvider)
+    }
+
+    fn GetPatternProvider(&self, patternid: UIA_PATTERN_ID) -> windows::core::Result<IUnknown> {
+        if patternid == UIA_InvokePatternId {
+            Ok(self_unknown(self).cast().unwrap())
+        } else {
+            Err(Error::from_hresult(E_INVALIDARG))
+        }
+    }
+
+    fn GetPropertyValue(&self, propertyid: UIA_PROPERTY_ID) -> windows::core::Result<VARIANT> {
+        let snap = self.model.snapshot();
+        let focused = snap.focus_button == Some(self.index);
+        let v = if propertyid == UIA_NamePropertyId {
+            VARIANT::from(self.name().as_str())
+        } else if propertyid == UIA_ControlTypePropertyId {
+            VARIANT::from(UIA_ButtonControlTypeId.0)
+        } else if propertyid == UIA_LocalizedControlTypePropertyId {
+            VARIANT::from("button")
+        } else if propertyid == UIA_AutomationIdPropertyId {
+            VARIANT::from(format!("NoteRiftButton{}", self.index).as_str())
+        } else if propertyid == UIA_ClassNamePropertyId {
+            VARIANT::from("NoteRiftButton")
+        } else if propertyid == UIA_FrameworkIdPropertyId {
+            VARIANT::from("NoteRift")
+        } else if propertyid == UIA_IsEnabledPropertyId
+            || propertyid == UIA_IsControlElementPropertyId
+            || propertyid == UIA_IsContentElementPropertyId
+            || propertyid == UIA_IsKeyboardFocusablePropertyId
+        {
+            VARIANT::from(true)
+        } else if propertyid == UIA_HasKeyboardFocusPropertyId {
+            VARIANT::from(focused)
+        } else {
+            VARIANT::default()
+        };
+        Ok(v)
+    }
+
+    fn HostRawElementProvider(&self) -> windows::core::Result<IRawElementProviderSimple> {
+        unsafe { UiaHostProviderFromHwnd(self.model.hwnd) }
+    }
+}
+
+impl IRawElementProviderFragment_Impl for ButtonProvider_Impl {
+    fn Navigate(
+        &self,
+        direction: NavigateDirection,
+    ) -> windows::core::Result<IRawElementProviderFragment> {
+        let snap = self.model.snapshot();
+        let neighbor = if direction == NavigateDirection_NextSibling {
+            let next = self.index + 1;
+            (next < snap.buttons.len()).then_some(next)
+        } else if direction == NavigateDirection_PreviousSibling {
+            self.index.checked_sub(1)
+        } else {
+            None
+        };
+        if let Some(i) = neighbor {
+            let p: IRawElementProviderSimple =
+                ButtonProvider::new(self.model.clone(), i).into();
+            return Ok(p.cast().unwrap());
+        }
+        if direction == NavigateDirection_Parent {
+            return Ok(self.doc().cast().unwrap());
+        }
+        Err(Error::from_hresult(E_INVALIDARG))
+    }
+
+    fn GetRuntimeId(&self) -> windows::core::Result<*mut SAFEARRAY> {
+        Ok(unsafe { i4_array(&[3, 100 + self.index as i32]) })
+    }
+
+    fn BoundingRectangle(&self) -> windows::core::Result<UiaRect> {
+        let snap = self.model.snapshot();
+        let scale = dpi_scale(self.model.hwnd);
+        let (wx, wy) = window_origin(self.model.hwnd);
+        let (x, y, w, h) = snap
+            .buttons
+            .get(self.index)
+            .map(|b| b.rect)
+            .unwrap_or((0.0, 0.0, 0.0, 0.0));
+        Ok(UiaRect {
+            left: wx + x as f64 * scale,
+            top: wy + y as f64 * scale,
+            width: w as f64 * scale,
+            height: h as f64 * scale,
+        })
+    }
+
+    fn GetEmbeddedFragmentRoots(&self) -> windows::core::Result<*mut SAFEARRAY> {
+        Ok(unsafe { unknown_array(&[]) })
+    }
+
+    fn SetFocus(&self) -> windows::core::Result<()> {
+        self.model.post(UIA_FOCUS_BUTTON, self.key);
+        Ok(())
+    }
+
+    fn FragmentRoot(&self) -> windows::core::Result<IRawElementProviderFragmentRoot> {
+        let root: IRawElementProviderSimple = DocProvider {
+            model: self.model.clone(),
+        }
+        .into();
+        Ok(root.cast().unwrap())
+    }
+}
+
+impl IInvokeProvider_Impl for ButtonProvider_Impl {
+    fn Invoke(&self) -> windows::core::Result<()> {
+        self.model.post(UIA_INVOKE, self.key);
+        Ok(())
+    }
+}
+
+// ---------------------------------------------------------------- act keys
+
+/// Stable identifiers for the controls exposed to UI Automation. Indices shift
+/// as the toolbar changes (an Undo button appears after the first edit), so
+/// buttons post these keys instead of a position in a snapshot list.
+pub fn act_key(act: Act) -> usize {
+    match act {
+        Act::TabNew => 10,
+        Act::Bold => 11,
+        Act::Italic => 12,
+        Act::Underline => 13,
+        Act::Strike => 14,
+        Act::FontPicker => 15,
+        Act::FontSizeDec => 16,
+        Act::FontSizeInc => 17,
+        Act::FontSizeField => 18,
+        Act::LineHeight => 19,
+        Act::TextColor => 20,
+        Act::HighlightColor => 21,
+        Act::Bullet => 22,
+        Act::Number => 23,
+        Act::Task => 24,
+        Act::IndentInc => 25,
+        Act::IndentDec => 26,
+        Act::ThemeToggle => 27,
+        Act::Search => 28,
+        Act::Print => 29,
+        Act::Save => 30,
+        Act::SaveAsDialog => 31,
+        Act::Export => 32,
+        Act::Copy => 33,
+        Act::Delete => 34,
+        Act::Undo => 35,
+        Act::Redo => 36,
+        Act::Tab(i) => 1_000 + i,
+        Act::TabClose(i) => 2_000 + i,
+        _ => 0,
+    }
+}
+
+pub fn act_from_key(key: usize) -> Option<Act> {
+    Some(match key {
+        10 => Act::TabNew,
+        11 => Act::Bold,
+        12 => Act::Italic,
+        13 => Act::Underline,
+        14 => Act::Strike,
+        15 => Act::FontPicker,
+        16 => Act::FontSizeDec,
+        17 => Act::FontSizeInc,
+        18 => Act::FontSizeField,
+        19 => Act::LineHeight,
+        20 => Act::TextColor,
+        21 => Act::HighlightColor,
+        22 => Act::Bullet,
+        23 => Act::Number,
+        24 => Act::Task,
+        25 => Act::IndentInc,
+        26 => Act::IndentDec,
+        27 => Act::ThemeToggle,
+        28 => Act::Search,
+        29 => Act::Print,
+        30 => Act::Save,
+        31 => Act::SaveAsDialog,
+        32 => Act::Export,
+        33 => Act::Copy,
+        34 => Act::Delete,
+        35 => Act::Undo,
+        36 => Act::Redo,
+        k if (1_000..2_000).contains(&k) => Act::Tab(k - 1_000),
+        k if (2_000..3_000).contains(&k) => Act::TabClose(k - 2_000),
+        _ => return None,
+    })
+}
+
+// ------------------------------------------------------------------- text range
+
+#[windows::core::implement(ITextRang
