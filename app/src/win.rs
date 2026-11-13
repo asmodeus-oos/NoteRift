@@ -439,4 +439,485 @@ impl Window {
             }
             WM_RBUTTONDOWN => {
                 let (x, y) = self.dip(lparam);
-    
+                unsafe {
+                    let _ = SetFocus(self.hwnd);
+                }
+                self.app.right_down(x, y);
+                self.invalidate();
+                Some(LRESULT(0))
+            }
+            WM_MOUSEWHEEL => {
+                let delta = ((wparam.0 >> 16) as u16 as i16) as f32 / 120.0;
+                let mut p = POINT::default();
+                unsafe {
+                    let _ = GetCursorPos(&mut p);
+                    let _ = ScreenToClient(self.hwnd, &mut p);
+                }
+                let scale = 96.0 / self.dpi.max(1.0);
+                self.app.wheel(p.x as f32 * scale, p.y as f32 * scale, delta);
+                self.invalidate();
+                Some(LRESULT(0))
+            }
+            WM_KEYDOWN => {
+                let vk = wparam.0 as u32;
+                let ctrl = unsafe { GetKeyState(VK_CONTROL.0 as i32) < 0 };
+                let shift = unsafe { GetKeyState(VK_SHIFT.0 as i32) < 0 };
+                self.app.key(vk, ctrl, shift);
+                self.invalidate();
+                Some(LRESULT(0))
+            }
+            WM_CHAR => {
+                let unit = wparam.0 as u16;
+                if (0xD800..0xDC00).contains(&unit) {
+                    self.high_surrogate = Some(unit);
+                } else if (0xDC00..0xE000).contains(&unit) {
+                    if let Some(hi) = self.high_surrogate.take() {
+                        let cp = 0x10000
+                            + (((hi as u32) - 0xD800) << 10)
+                            + ((unit as u32) - 0xDC00);
+                        if let Some(c) = char::from_u32(cp) {
+                            self.app.char_in(c);
+                        }
+                    }
+                } else {
+                    self.high_surrogate = None;
+                    if let Some(c) = char::from_u32(unit as u32) {
+                        self.app.char_in(c);
+                    }
+                }
+                self.invalidate();
+                Some(LRESULT(0))
+            }
+            WM_UNICHAR => {
+                let cp = wparam.0 as u32;
+                if cp == 0xFFFF {
+                    return Some(LRESULT(1));
+                }
+                if let Some(c) = char::from_u32(cp) {
+                    self.app.char_in(c);
+                }
+                self.invalidate();
+                Some(LRESULT(0))
+            }
+            WM_SIZE => {
+                self.resize();
+                self.app.maximized = unsafe { IsZoomed(self.hwnd).as_bool() };
+                self.invalidate();
+                Some(LRESULT(0))
+            }
+            WM_GETOBJECT => {
+                // Hand UIA the provider built in `uia`: a Document element with
+                // TextPattern plus one Button child per toolbar control.
+                use windows::Win32::UI::Accessibility::UiaReturnRawElementProvider;
+                const UIA_ROOT_OBJECT_ID: isize = -25;
+                if lparam.0 == UIA_ROOT_OBJECT_ID {
+                    if let Some(provider) = &self.uia_provider {
+                        return Some(unsafe {
+                            UiaReturnRawElementProvider(self.hwnd, wparam, lparam, provider)
+                        });
+                    }
+                }
+                None
+            }
+            uia::WM_UIA => {
+                let index = wparam.0;
+                match lparam.0 {
+                    uia::UIA_INVOKE => self.app.uia_invoke(index),
+                    uia::UIA_FOCUS_BUTTON => self.app.uia_focus(index),
+                    uia::UIA_APPLY_SELECTION => self.app.apply_uia_selection(),
+                    uia::UIA_FOCUS_DOCUMENT => self.app.focus = crate::app::Focus::Editor,
+                    _ => {}
+                }
+                self.invalidate();
+                Some(LRESULT(0))
+            }
+            WM_IME_STARTCOMPOSITION => {
+                self.position_ime();
+                Some(LRESULT(0))
+            }
+            WM_IME_COMPOSITION => {
+                let flags = lparam.0 as u32;
+                if flags & GCS_RESULTSTR.0 != 0 {
+                    if let Some(s) = ime_string(self.hwnd, GCS_RESULTSTR) {
+                        self.app.insert_text(&s);
+                    }
+                } else if flags & GCS_COMPSTR.0 != 0 {
+                    // Keep the system composition window pinned to the caret
+                    // while the string is being composed.
+                    self.position_ime();
+                }
+                self.invalidate();
+                Some(LRESULT(0))
+            }
+            WM_IME_ENDCOMPOSITION => {
+                self.invalidate();
+                Some(LRESULT(0))
+            }
+            WM_IME_CHAR => {
+                // The committed string already arrived through
+                // WM_IME_COMPOSITION/GCS_RESULTSTR; suppress the per-character
+                // duplicate Windows would otherwise turn into WM_CHAR.
+                Some(LRESULT(0))
+            }
+            WM_IME_SETCONTEXT => None,
+            WM_DPICHANGED => {
+                let dpi = (wparam.0 & 0xFFFF) as u32;
+                if dpi > 0 {
+                    self.dpi = dpi as f32;
+                }
+                let rect = lparam.0 as *const RECT;
+                if !rect.is_null() {
+                    unsafe {
+                        let r = *rect;
+                        let _ = SetWindowPos(
+                            self.hwnd,
+                            HWND::default(),
+                            r.left,
+                            r.top,
+                            r.right - r.left,
+                            r.bottom - r.top,
+                            SWP_NOZORDER | SWP_NOACTIVATE,
+                        );
+                    }
+                }
+                self.remember_place();
+                self.resize();
+                self.invalidate();
+                Some(LRESULT(0))
+            }
+            WM_ERASEBKGND => Some(LRESULT(1)),
+            WM_PAINT => {
+                let mut ps = PAINTSTRUCT::default();
+                unsafe {
+                    let _ = BeginPaint(self.hwnd, &mut ps);
+                }
+                self.paint_now();
+                unsafe {
+                    let _ = EndPaint(self.hwnd, &ps);
+                }
+                Some(LRESULT(0))
+            }
+            WM_TIMER => {
+                self.app.tick(now);
+                self.invalidate();
+                Some(LRESULT(0))
+            }
+            WM_ACTIVATE => {
+                if (wparam.0 & 0xFFFF) as u32 == WA_INACTIVE {
+                    self.app.autosave();
+                }
+                self.invalidate();
+                Some(LRESULT(0))
+            }
+            WM_SETTINGCHANGE | WM_THEMECHANGED => {
+                self.invalidate();
+                None
+            }
+            WM_CLOSE => {
+                // Never destroy a window while any note could not be persisted.
+                if let Err(e) = self.app.flush_all() {
+                    self.app.toast(format!("Not closed: {e}"), now);
+                    self.invalidate();
+                    return Some(LRESULT(0));
+                }
+                unsafe {
+                    let _ = DestroyWindow(self.hwnd);
+                }
+                Some(LRESULT(0))
+            }
+            WM_DESTROY => {
+                if let Some(p) = &self.uia_provider {
+                    unsafe {
+                        let _ = UiaDisconnectProvider(p);
+                    }
+                }
+                unsafe {
+                    let _ = KillTimer(self.hwnd, TIMER_ID);
+                    PostQuitMessage(0);
+                }
+                Some(LRESULT(0))
+            }
+            _ => None,
+        }
+    }
+}
+
+unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut Window;
+    if !ptr.is_null() {
+        if let Some(r) = (*ptr).handle(msg, wparam, lparam) {
+            return r;
+        }
+    }
+    DefWindowProcW(hwnd, msg, wparam, lparam)
+}
+
+fn dpi_of(hwnd: HWND) -> f32 {
+    let d = unsafe { GetDpiForWindow(hwnd) };
+    if d == 0 {
+        96.0
+    } else {
+        d as f32
+    }
+}
+
+fn wide(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain(Some(0)).collect()
+}
+
+/// Read a composition string from the IME attached to the window.
+fn ime_string(hwnd: HWND, which: windows::Win32::UI::Input::Ime::IME_COMPOSITION_STRING) -> Option<String> {
+    unsafe {
+        let himc = ImmGetContext(hwnd);
+        if himc.is_invalid() {
+            return None;
+        }
+        let bytes = ImmGetCompositionStringW(himc, which, None, 0);
+        let mut out = None;
+        if bytes > 0 && bytes % 2 == 0 {
+            let mut buf = vec![0u16; bytes as usize / 2];
+            let n = ImmGetCompositionStringW(
+                himc,
+                which,
+                Some(buf.as_mut_ptr() as *mut c_void),
+                bytes as u32,
+            );
+            if n > 0 {
+                out = Some(String::from_utf16_lossy(&buf[..n as usize / 2]));
+            }
+        }
+        let _ = ImmReleaseContext(hwnd, himc);
+        out
+    }
+}
+
+// --------------------------------------------------------------- DWM appearance
+
+fn setup_backdrop(hwnd: HWND) -> bool {
+    unsafe {
+        let backdrop = DWMSBT_MAINWINDOW;
+        let mica = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_SYSTEMBACKDROP_TYPE,
+            &backdrop as *const DWM_SYSTEMBACKDROP_TYPE as *const c_void,
+            size_of::<DWM_SYSTEMBACKDROP_TYPE>() as u32,
+        )
+        .is_ok();
+        let corner = DWMWCP_ROUND;
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_WINDOW_CORNER_PREFERENCE,
+            &corner as *const DWM_WINDOW_CORNER_PREFERENCE as *const c_void,
+            size_of::<DWM_WINDOW_CORNER_PREFERENCE>() as u32,
+        );
+        mica
+    }
+}
+
+pub fn set_dark(hwnd: HWND, dark: bool) {
+    let v: i32 = if dark { 1 } else { 0 };
+    unsafe {
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_USE_IMMERSIVE_DARK_MODE,
+            &v as *const i32 as *const c_void,
+            4,
+        );
+    }
+}
+
+// ---------------------------------------------------------------- window actions
+
+pub fn minimize(hwnd: HWND) {
+    unsafe {
+        ShowWindow(hwnd, SW_MINIMIZE);
+    }
+}
+
+pub fn toggle_max(hwnd: HWND) {
+    unsafe {
+        if IsZoomed(hwnd).as_bool() {
+            ShowWindow(hwnd, SW_RESTORE);
+        } else {
+            ShowWindow(hwnd, SW_MAXIMIZE);
+        }
+    }
+}
+
+pub fn close_window(hwnd: HWND) {
+    unsafe {
+        let _ = PostMessageW(hwnd, WM_CLOSE, WPARAM(0), LPARAM(0));
+    }
+}
+
+pub fn set_title(hwnd: HWND, title: &str) {
+    let t = wide(title);
+    unsafe {
+        let _ = SetWindowTextW(hwnd, PCWSTR(t.as_ptr()));
+    }
+}
+
+/// Delete a note through the shell so it lands in the Recycle Bin instead of
+/// being destroyed. Returns an error when the shell refuses or the user
+/// cancels, which the caller must not report as success.
+pub fn recycle_file(path: &Path) -> Result<(), String> {
+    use windows::Win32::UI::Shell::{
+        SHFileOperationW, FOF_ALLOWUNDO, FOF_NOCONFIRMATION, FOF_SILENT, FO_DELETE,
+        SHFILEOPSTRUCTW,
+    };
+    let mut from: Vec<u16> = path.as_os_str().encode_wide().collect();
+    from.push(0);
+    from.push(0);
+    let mut op = SHFILEOPSTRUCTW {
+        wFunc: FO_DELETE as u32,
+        pFrom: PCWSTR(from.as_ptr()),
+        fFlags: (FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_SILENT).0 as u16,
+        ..Default::default()
+    };
+    let rc = unsafe { SHFileOperationW(&mut op) };
+    if rc != 0 {
+        return Err(format!("shell error {rc}"));
+    }
+    if op.fAnyOperationsAborted.as_bool() {
+        return Err("the operation was cancelled".into());
+    }
+    Ok(())
+}
+
+// ------------------------------------------------------------------ clipboard
+
+pub fn clipboard_get(hwnd: HWND) -> Option<String> {
+    unsafe {
+        if OpenClipboard(hwnd).is_err() {
+            return None;
+        }
+        let mut out = None;
+        if IsClipboardFormatAvailable(CF_UNICODETEXT).is_ok() {
+            if let Ok(h) = GetClipboardData(CF_UNICODETEXT) {
+                let hg = windows::Win32::Foundation::HGLOBAL(h.0);
+                let p = GlobalLock(hg) as *const u16;
+                if !p.is_null() {
+                    // Never scan past the allocation: a clipboard owner may omit
+                    // the terminating NUL or publish a block shorter than the
+                    // first one. Without this bound the loop is an OOB read.
+                    let cap = (GlobalSize(hg) / 2).min(8_000_000);
+                    let mut len = 0usize;
+                    while len < cap && *p.add(len) != 0 {
+                        len += 1;
+                    }
+                    let slice = std::slice::from_raw_parts(p, len);
+                    out = Some(String::from_utf16_lossy(slice));
+                    let _ = GlobalUnlock(hg);
+                }
+            }
+        }
+        let _ = CloseClipboard();
+        out
+    }
+}
+
+/// Whether the clipboard currently offers text, without opening it.
+pub fn clipboard_has_text() -> bool {
+    unsafe { IsClipboardFormatAvailable(CF_UNICODETEXT).is_ok() }
+}
+
+pub fn clipboard_set(hwnd: HWND, text: &str) {
+    let utf16: Vec<u16> = text.encode_utf16().chain(Some(0)).collect();
+    let bytes = utf16.len() * 2;
+    unsafe {
+        let Ok(h) = GlobalAlloc(GMEM_MOVEABLE, bytes) else {
+            return;
+        };
+        let p = GlobalLock(h) as *mut u8;
+        if p.is_null() {
+            return;
+        }
+        std::ptr::copy_nonoverlapping(utf16.as_ptr() as *const u8, p, bytes);
+        let _ = GlobalUnlock(h);
+        if OpenClipboard(hwnd).is_err() {
+            return;
+        }
+        let _ = EmptyClipboard();
+        let handle = windows::Win32::Foundation::HANDLE(h.0);
+        let _ = SetClipboardData(CF_UNICODETEXT, handle);
+        let _ = CloseClipboard();
+    }
+}
+
+// --------------------------------------------------------------------- printing
+
+pub fn shell_print(path: &Path) {
+    let file: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+    let print = wide("print");
+    let open = wide("open");
+    unsafe {
+        let r = ShellExecuteW(
+            HWND::default(),
+            PCWSTR(print.as_ptr()),
+            PCWSTR(file.as_ptr()),
+            PCWSTR::null(),
+            PCWSTR::null(),
+            SW_SHOWNORMAL,
+        );
+        if r.0 as isize <= 32 {
+            let _ = ShellExecuteW(
+                HWND::default(),
+                PCWSTR(open.as_ptr()),
+                PCWSTR(file.as_ptr()),
+                PCWSTR::null(),
+                PCWSTR::null(),
+                SW_SHOWNORMAL,
+            );
+        }
+    }
+}
+
+/// Send a finished PDF to one specific printer through the shell.
+pub fn print_to(path: &Path, printer: &str) {
+    let file: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+    let verb = wide("printto");
+    let params = wide(&format!("\"{printer}\""));
+    unsafe {
+        ShellExecuteW(
+            HWND::default(),
+            PCWSTR(verb.as_ptr()),
+            PCWSTR(file.as_ptr()),
+            PCWSTR(params.as_ptr()),
+            PCWSTR::null(),
+            SW_HIDE,
+        );
+    }
+}
+
+/// Every printer the spooler knows about: local queues plus network links.
+pub fn printers() -> Vec<String> {
+    use windows::Win32::Graphics::Printing::{
+        EnumPrintersW, PRINTER_ENUM_CONNECTIONS, PRINTER_ENUM_LOCAL, PRINTER_INFO_4W,
+    };
+    let flags = PRINTER_ENUM_LOCAL | PRINTER_ENUM_CONNECTIONS;
+    let mut needed = 0u32;
+    let mut returned = 0u32;
+    unsafe {
+        let _ = EnumPrintersW(flags, PCWSTR::null(), 4, None, &mut needed, &mut returned);
+    }
+    if needed == 0 {
+        return Vec::new();
+    }
+    let mut buf = vec![0u8; needed as usize];
+    unsafe {
+        let _ = EnumPrintersW(
+            flags,
+            PCWSTR::null(),
+            4,
+            Some(&mut buf[..]),
+            &mut needed,
+            &mut returned,
+        );
+    }
+    let mut out: Vec<String> = Vec::new();
+    let arr = buf.as_ptr() as *const PRINTER_INFO_4W;
+    for i in 0..returned as usize {
+        unsafe {
+            let info = &*arr.add(i);
+            if !info.pPrinterName.is_null() {
+                out.push(info.pPrinterName.to_st
