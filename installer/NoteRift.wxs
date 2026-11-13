@@ -1,0 +1,69 @@
+<?xml version="1.0" encoding="utf-8"?>
+<Wix xmlns="http://schemas.microsoft.com/wix/2006/wi">
+  <Product Id="*"
+           Name="NoteRift"
+           Language="1033"
+           Version="$(var.Version)"
+           Manufacturer="NoteRift"
+           UpgradeCode="8F1D2C64-3B7A-4C51-9E22-6A5D0B4F7A13">
+
+    <Package InstallerVersion="500"
+             Compressed="yes"
+             InstallScope="perMachine"
+             Platform="x64"
+             Description="NoteRift — native Windows 11 rich-text notepad"
+             Comments="Direct2D + DirectWrite, zero web technology" />
+
+    <MajorUpgrade DowngradeErrorMessage="A newer version of NoteRift is already installed." />
+    <MediaTemplate EmbedCab="yes" />
+
+    <!-- Add/Remove Programs entry -->
+    <Icon Id="NoteRift.exe" SourceFile="target\release\NoteRift.exe" />
+    <Property Id="ARPPRODUCTICON" Value="NoteRift.exe" />
+    <Property Id="ARPHELPLINK" Value="https://noterift.app" />
+    <Property Id="WIXUI_INSTALLDIR" Value="INSTALLFOLDER" />
+
+    <Directory Id="TARGETDIR" Name="SourceDir">
+      <Directory Id="ProgramFiles64Folder">
+        <Directory Id="INSTALLFOLDER" Name="NoteRift" />
+      </Directory>
+
+      <Directory Id="ProgramMenuFolder">
+        <Directory Id="ApplicationProgramsFolder" Name="NoteRift" />
+      </Directory>
+
+      <Directory Id="DesktopFolder" />
+    </Directory>
+
+    <DirectoryRef Id="INSTALLFOLDER">
+      <Component Id="MainExecutable" Guid="B0C1E4A2-6D5F-4E31-8A79-2F3C5B7D9E01" Win64="yes">
+        <File Id="NoteRiftExe"
+              Name="NoteRift.exe"
+              Source="target\release\NoteRift.exe"
+              KeyPath="yes">
+          <Shortcut Id="DesktopShortcut"
+                    Directory="DesktopFolder"
+                    Name="NoteRift"
+                    Description="Native Windows 11 rich-text notepad"
+                    WorkingDirectory="INSTALLFOLDER"
+                    Icon="NoteRift.exe"
+                    Advertise="yes" />
+          <Shortcut Id="StartMenuShortcut"
+                    Directory="ApplicationProgramsFolder"
+                    Name="NoteRift"
+                    Description="Native Windows 11 rich-text notepad"
+                    WorkingDirectory="INSTALLFOLDER"
+                    Icon="NoteRift.exe"
+                    Advertise="yes" />
+        </File>
+        <RemoveFolder Id="RemoveApplicationProgramsFolder"
+                      Directory="ApplicationProgramsFolder"
+                      On="uninstall" />
+      </Component>
+
+      <Component Id="AppLicense" Guid="C7E23A55-91B4-4F28-A6D3-5E8F1B2C4D67" Win64="yes">
+        <File Id="LicenseRtf" Name="License.rtf" Source="installer\License.rtf" KeyPath="yes" />
+      </Component>
+
+      <!-- File types. The app also registers the same mapping under HKCU on
+           first launch, which is what makes 
