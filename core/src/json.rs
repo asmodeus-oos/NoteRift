@@ -185,4 +185,92 @@ pub fn task_line(text: &str, checked: bool) -> FilePara {
             end: text.len(),
             fmt: Fmt {
                 highlight: Some(Rgba::rgb(232, 184, 75)),
-                ..Default::default(
+                ..Default::default()
+            },
+        }],
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::doc::{Pos, Sel};
+
+    #[test]
+    fn lossless_roundtrip() {
+        let mut d = Doc::new("Segoe UI Variable Text", 15.0);
+        d.insert_text(Pos::new(0, 0), "Title line\nBold move\nbullet one\ntask one\n");
+        d.paras[1].block.list = ListKind::Bullet;
+        d.paras[1].block.indent = 1;
+        d.paras[2].block.list = ListKind::Task;
+        d.paras[2].block.checked = true;
+        d.paras[2].block.line_height = LineHeight::P15;
+        d.apply_fmt(Pos::new(0, 0), Pos::new(0, 5), &mut |f| {
+            f.bold = true;
+            f.color = Some(Rgba::rgb(232, 184, 75));
+            f.highlight = Some(Rgba::rgb(255, 240, 180));
+            f.font = Some("Georgia".into());
+            f.size = Some(22.0);
+            f.underline = true;
+            f.italic = true;
+            f.strike = true;
+        });
+
+        let json = d.to_json();
+        let d2 = Doc::from_json(&json).unwrap();
+
+        assert_eq!(d.plain_text(), d2.plain_text());
+        assert_eq!(d.paras.len(), d2.paras.len());
+        assert_eq!(d.default_font, d2.default_font);
+        assert_eq!(d.default_size, d2.default_size);
+        for (a, b) in d.paras.iter().zip(d2.paras.iter()) {
+            assert_eq!(a.block, b.block);
+            assert_eq!(a.spans, b.spans);
+        }
+        assert_eq!(d.selection_text(Sel::collapsed(Pos::new(0, 0))).len(), 0);
+        // Re-serialising produces byte-identical JSON.
+        assert_eq!(json, d2.to_json());
+    }
+
+    #[test]
+    fn recovers_from_bad_spans() {
+        let json = r##"{
+          "format":"noterift","version":1,"title":"t","defaultFont":"Segoe UI","defaultSize":15,
+          "createdAt":0,"updatedAt":0,
+          "paragraphs":[{"text":"hello","spans":[{"start":0,"end":99,"bold":true},{"start":3,"end":5}]}]
+        }"##;
+        let d = Doc::from_json(json).unwrap();
+        let total: usize = d.paras[0].spans.iter().map(|s| s.end - s.start).sum();
+        assert_eq!(total, 5);
+        assert!(d.paras[0].spans[0].fmt.bold);
+    }
+
+    #[test]
+    fn clamps_degenerate_file_values() {
+        let json = r##"{
+          "format":"noterift","version":1,"title":"t","defaultFont":"Segoe UI","defaultSize":1e30,
+          "createdAt":0,"updatedAt":0,
+          "paragraphs":[{"text":"hello","spans":[],"indent":250}]
+        }"##;
+        let d = Doc::from_json(json).unwrap();
+        assert_eq!(d.default_size, 400.0);
+        assert_eq!(d.paras[0].block.indent, 9);
+    }
+
+    #[test]
+    fn rejects_oversized_input() {
+        let big = "x".repeat(MAX_FILE_BYTES + 1);
+        assert!(Doc::from_json(&big).is_err());
+    }
+
+    #[test]
+    fn memory_bytes_counts_retained_text() {
+        let mut d = Doc::new("Segoe UI", 15.0);
+        let base = d.memory_bytes();
+        d.insert_text(Pos::new(0, 0), &"abc".repeat(1000));
+        d.delete_range(Pos::new(0, 0), Pos::new(0, 900));
+        // Deleted bytes stay in the piece table's original buffer.
+        assert!(d.memory_bytes() > base);
+        assert!(d.memory_bytes() >= 3000);
+    }
+}
