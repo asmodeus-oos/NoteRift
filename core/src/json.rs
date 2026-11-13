@@ -95,4 +95,94 @@ impl Doc {
     }
 
     pub fn from_file_doc(f: FileDoc) -> Doc {
-        let mut paras:
+        let mut paras: Vec<Para> = Vec::with_capacity(f.paragraphs.len());
+        for fp in f.paragraphs {
+            let mut p = Para::new("");
+            p.text.insert(0, &fp.text);
+            p.spans = normalize_file_spans(&fp.text, fp.spans);
+            p.block = Block {
+                list: fp.list,
+                indent: fp.indent.min(9),
+                line_height: fp.line_height,
+                checked: fp.checked,
+            };
+            paras.push(p);
+        }
+        if paras.is_empty() {
+            paras.push(Para::new(""));
+        }
+        Doc {
+            paras,
+            default_font: truncate_chars(&f.default_font, 128),
+            // A corrupt file can carry NaN or 1e30 here; both poison every
+            // downstream line-height calculation, so clamp to a sane range.
+            default_size: if f.default_size.is_finite() && f.default_size > 0.0 {
+                f.default_size.clamp(6.0, 400.0)
+            } else {
+                15.0
+            },
+            title: truncate_chars(&f.title, 512),
+            created_at: f.created_at,
+            updated_at: f.updated_at,
+            version: 1,
+        }
+    }
+
+    pub fn to_json(&self) -> String {
+        serde_json::to_string_pretty(&self.to_file_doc()).unwrap_or_else(|_| "{}".into())
+    }
+
+    pub fn from_json(s: &str) -> Result<Doc, String> {
+        if s.len() > MAX_FILE_BYTES {
+            return Err(format!(
+                "file is larger than the {} MB limit",
+                MAX_FILE_BYTES >> 20
+            ));
+        }
+        let f: FileDoc =
+            serde_json::from_str(s).map_err(|e| format!("invalid .noterift: {e}"))?;
+        if f.format != FORMAT && f.format != LEGACY_FORMAT {
+            return Err(format!("unknown format '{}'", f.format));
+        }
+        if f.paragraphs.len() > MAX_PARAGRAPHS {
+            return Err("document has too many paragraphs".into());
+        }
+        let mut bytes = 0usize;
+        for p in &f.paragraphs {
+            bytes = bytes.saturating_add(p.text.len());
+            if bytes > MAX_TEXT_BYTES {
+                return Err("document text is too large".into());
+            }
+        }
+        Ok(Doc::from_file_doc(f))
+    }
+}
+
+/// Refuse files bigger than this before parsing them. NoteRift notes are text;
+/// anything this large is corrupt or not ours.
+pub const MAX_FILE_BYTES: usize = 64 * 1024 * 1024;
+const MAX_TEXT_BYTES: usize = 64 * 1024 * 1024;
+const MAX_PARAGRAPHS: usize = 200_000;
+
+fn truncate_chars(s: &str, max: usize) -> String {
+    if s.chars().count() <= max {
+        s.to_string()
+    } else {
+        s.chars().take(max).collect()
+    }
+}
+
+/// Convenience for the "Insert Task" and checklist features in tests.
+pub fn task_line(text: &str, checked: bool) -> FilePara {
+    FilePara {
+        text: text.to_string(),
+        list: ListKind::Task,
+        indent: 0,
+        line_height: LineHeight::P10,
+        checked,
+        spans: vec![Span {
+            start: 0,
+            end: text.len(),
+            fmt: Fmt {
+                highlight: Some(Rgba::rgb(232, 184, 75)),
+                ..Default::default(
