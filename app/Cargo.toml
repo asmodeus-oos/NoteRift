@@ -1,0 +1,19 @@
+[package]
+name = "noterift"
+version = "2.0.0"
+edition = "2021"
+description = "NoteRift — native Windows 11 rich-text notepad (Direct2D + DirectWrite, zero web tech)"
+
+[[bin]]
+name = "NoteRift"
+path = "src/main.rs"
+
+[dependencies]
+nrcore = { path = "../core" }
+windows-core = "0.58"
+windows = { version = "0.58", features = [
+    "implement",
+    "Win32_Foundation",
+    "Foundation_Numerics",
+    "Win32_Graphics_Direct2D",
+    "Win32_Graphics_Dire
