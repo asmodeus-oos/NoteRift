@@ -174,4 +174,74 @@ impl TextField {
     }
     pub fn clear(&mut self) {
         self.value.clear();
-        se
+        self.cursor = 0;
+    }
+    pub fn insert(&mut self, c: char) {
+        if self.max_chars > 0 && self.value.chars().count() >= self.max_chars {
+            return;
+        }
+        if self.replace_on_type {
+            self.clear();
+            self.replace_on_type = false;
+        }
+        if !self.value.is_char_boundary(self.cursor) {
+            self.cursor = self.value.len();
+        }
+        self.value.insert(self.cursor, c);
+        self.cursor += c.len_utf8();
+    }
+    pub fn backspace(&mut self) -> bool {
+        if self.cursor == 0 {
+            return false;
+        }
+        let mut prev = self.cursor - 1;
+        while prev > 0 && !self.value.is_char_boundary(prev) {
+            prev -= 1;
+        }
+        self.value.replace_range(prev..self.cursor, "");
+        self.cursor = prev;
+        true
+    }
+    pub fn delete(&mut self) -> bool {
+        if self.cursor >= self.value.len() {
+            return false;
+        }
+        let mut next = self.cursor + 1;
+        while next < self.value.len() && !self.value.is_char_boundary(next) {
+            next += 1;
+        }
+        self.value.replace_range(self.cursor..next, "");
+        true
+    }
+    pub fn left(&mut self) {
+        let mut p = self.cursor.saturating_sub(1);
+        while p > 0 && !self.value.is_char_boundary(p) {
+            p -= 1;
+        }
+        self.cursor = p;
+    }
+    pub fn right(&mut self) {
+        if self.cursor >= self.value.len() {
+            return;
+        }
+        let mut n = self.cursor + 1;
+        while n < self.value.len() && !self.value.is_char_boundary(n) {
+            n += 1;
+        }
+        self.cursor = n;
+    }
+    pub fn home(&mut self) {
+        self.cursor = 0;
+    }
+    pub fn end(&mut self) {
+        self.cursor = self.value.len();
+    }
+    pub fn is_empty(&self) -> bool {
+        self.value.is_empty()
+    }
+}
+
+/// True if `c` may be typed into a hex colour field.
+pub fn hex_input_char(c: char) -> bool {
+    c.is_ascii_hexdigit() || c == '#'
+}
