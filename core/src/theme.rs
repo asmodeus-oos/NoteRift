@@ -148,4 +148,93 @@ impl Theme {
             text_muted: m(self.text_muted, to.text_muted),
             text_faint: m(self.text_faint, to.text_faint),
             text_on_accent: m(self.text_on_accent, to.text_on_accent),
-            hairline: m
+            hairline: m(self.hairline, to.hairline),
+            hairline_strong: m(self.hairline_strong, to.hairline_strong),
+            accent: m(self.accent, to.accent),
+            accent_soft: m(self.accent_soft, to.accent_soft),
+            accent_strong: m(self.accent_strong, to.accent_strong),
+            caret: m(self.caret, to.caret),
+            selection: m(self.selection, to.selection),
+            find_match: m(self.find_match, to.find_match),
+            find_current: m(self.find_current, to.find_current),
+            scrollbar: m(self.scrollbar, to.scrollbar),
+            scrollbar_hover: m(self.scrollbar_hover, to.scrollbar_hover),
+            shadow: m(self.shadow, to.shadow),
+            danger: m(self.danger, to.danger),
+            task_done: m(self.task_done, to.task_done),
+        }
+    }
+
+    /// Translucent chrome fill used over the Mica backdrop.
+    pub fn chrome(&self, alpha: u8) -> Rgba {
+        Rgba(self.chrome_tint.0, self.chrome_tint.1, self.chrome_tint.2, alpha)
+    }
+}
+
+/// Swatches offered by the text-colour picker: monochrome ramp + the warm accent.
+pub const TEXT_SWATCHES: [Rgba; 12] = [
+    Rgba(0x1A, 0x1A, 0x1C, 255),
+    Rgba(0x3D, 0x3D, 0x44, 255),
+    Rgba(0x5E, 0x5E, 0x66, 255),
+    Rgba(0x8E, 0x8E, 0x96, 255),
+    Rgba(0xB4, 0xB4, 0xBA, 255),
+    Rgba(0xD6, 0xD6, 0xDA, 255),
+    Rgba(0xFF, 0xFF, 0xFF, 255),
+    Rgba(0xE8, 0xB8, 0x4B, 255),
+    Rgba(0xC8, 0x96, 0x22, 255),
+    Rgba(0x8A, 0x6A, 0x2A, 255),
+    Rgba(0xC6, 0x2B, 0x2B, 255),
+    Rgba(0x2B, 0x6C, 0xC6, 255),
+];
+
+/// Swatches offered by the highlight picker: warm tints first, then neutrals.
+pub const HIGHLIGHT_SWATCHES: [Rgba; 12] = [
+    Rgba(0xE8, 0xB8, 0x4B, 0x66),
+    Rgba(0xF2, 0xD9, 0x8A, 0x70),
+    Rgba(0xF6, 0xE7, 0xBC, 0x90),
+    Rgba(0xE9, 0xD8, 0xC0, 0x80),
+    Rgba(0xD9, 0xE3, 0xC8, 0x70),
+    Rgba(0xCF, 0xDE, 0xE8, 0x70),
+    Rgba(0xE3, 0xCF, 0xDE, 0x70),
+    Rgba(0xE0, 0xE0, 0xE0, 0x70),
+    Rgba(0x9E, 0x9E, 0x9E, 0x50),
+    Rgba(0xE8, 0xB8, 0x4B, 0xA0),
+    Rgba(0xC8, 0x96, 0x22, 0x88),
+    Rgba(0xFF, 0xFF, 0xFF, 0x00),
+];
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cross_fade_runs_between_the_two_palettes() {
+        let (light, dark) = (Theme::light(), Theme::dark());
+        assert_eq!(light.lerp(&dark, 0.0).window_bg, light.window_bg);
+        assert_eq!(light.lerp(&dark, 1.0).window_bg, dark.window_bg);
+        let mid = light.lerp(&dark, 0.5);
+        assert_ne!(mid.window_bg, light.window_bg);
+        assert_ne!(mid.window_bg, dark.window_bg);
+        // The shell switches at once, translucency keeps its alpha.
+        assert!(mid.dark);
+        assert_eq!(mid.chrome(0x33).3, 0x33);
+    }
+}
+
+pub struct Metrics;
+
+impl Metrics {
+    pub const TITLEBAR_H: f32 = 40.0;
+    pub const TABSTRIP_H: f32 = 48.0;
+    pub const TOOLBAR_H: f32 = 46.0;
+    pub const STATUS_H: f32 = 28.0;
+    pub const RADIUS: f32 = 8.0;
+    pub const BTN: f32 = 30.0;
+    pub const GAP: f32 = 4.0;
+    pub const UI_TEXT: f32 = 13.0;
+    pub const SMALL_TEXT: f32 = 11.5;
+    pub const SCROLLBAR_W: f32 = 10.0;
+    pub const CANVAS_PAD_X: f32 = 64.0;
+    pub const CANVAS_PAD_TOP: f32 = 40.0;
+    pub const INDENT_STEP: f32 = 22.0;
+}
