@@ -24,4 +24,45 @@ at 16px, distinctive enough to hold up as a dock/app icon. One accent color
   "symbolic" icon — it's meant for header bars and system UI that tint icons
   to match the current theme (light/dark, accent color), not for the dock.
 - `png/renote-{16,20,24,32,48,64,128,256,512}.png` — pre-rendered raster set
-  (freedesktop hicolor + Windows standard sizes), generated from the tw
+  (freedesktop hicolor + Windows standard sizes), generated from the two SVGs
+  above with `rsvg-convert`.
+- `renote.ico` — multi-resolution Windows icon (16/24/32/48/256) bundled from
+  the PNGs above, ready to embed.
+
+## Windows (titlebar + taskbar + .exe icon)
+
+1. **Exe/taskbar icon at build time** — point `winres` at `renote.ico` in
+   `build.rs`:
+   ```rust
+   // build.rs
+   fn main() {
+       #[cfg(windows)]
+       {
+           let mut res = winres::WindowsResource::new();
+           res.set_icon("assets/renote.ico");
+           res.compile().unwrap();
+       }
+   }
+   ```
+   This is what shows in the taskbar, Alt-Tab, and File Explorer.
+
+2. **Runtime window icon** (titlebar, if you're setting it via `winit` rather
+   than relying on the exe resource) — decode a PNG into RGBA and hand it to
+   `winit`:
+   ```rust
+   let img = image::open("assets/renote-32.png")?.into_rgba8();
+   let (w, h) = img.dimensions();
+   let icon = winit::window::Icon::from_rgba(img.into_raw(), w, h)?;
+   window.set_window_icon(Some(icon));
+   ```
+
+## Ubuntu / Linux
+
+Two separate things need the icon, and they're wired differently:
+
+1. **Dock / app launcher icon** — on Wayland (the Ubuntu default), this is
+   *not* set by an in-app API call. GNOME looks up the icon via your app's
+   `.desktop` file, matched by app-id/`WM_CLASS`. Install the icon into the
+   standard theme path and reference it by name:
+   ```
+   
