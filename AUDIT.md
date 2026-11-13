@@ -79,4 +79,85 @@ Sorted by severity. Each item lists location, root cause and the fix applied/nee
 
 ## 2. Security
 
-| # | Finding | Locatio
+| # | Finding | Location | Rating | Assessment / remediation |
+|---|---|---|---|---|
+| S1 | Out-of-bounds heap read from clipboard | `win.rs:684` | **High** | See B2. Only requires copying from a buggy/hostile app, no privileges. Fixed by `GlobalSize` bound. |
+| S2 | Unbounded parse of local note files | `json.rs:97`, `app.rs:490` | **Medium** | A malicious `.noterift` received by mail and opened (once Ctrl+O exists) can exhaust memory. Low impact (no code execution, `serde` is memory-safe) but hard-crash. Fixed by caps. |
+| S3 | Degenerate layout values from file | `json.rs:111-117` | **Low** | `default_size` is used in line-height math; NaN/∞ can panic in `line_h` or produce huge DirectWrite sizes. Clamped. |
+| S4 | PDF export ignores `OS/2.fsType` embedding restrictions | `pdf.rs` / `ttf.rs` | **Low (legal)** | The writer embeds subsets of arbitrary installed fonts without checking the embedding-permission bits. Not a memory-safety issue; a licensing consideration. Recommend honoring `fsType` (0x0002 restricted) before release. |
+| S5 | TrueType parser uses unchecked slices | `ttf.rs` (`be16`/`be32`, table seeks) | **Low** | Only system fonts from `C:\Windows\Fonts` are parsed, so the trust boundary is the OS. Would become Medium if user-supplied fonts are ever loaded. Add bounds checks when that happens. |
+| S6 | Exported Markdown/HTML/PDF injection | `md.rs`, `pdf.rs` | **None** | Markdown escapes all CommonMark metacharacters and PDF strings are length-prefixed hex/literal-safe. Verified by existing tests. |
+| S7 | Temp/atomic write permissions | `app.rs:235` `write_atomic` | **Good** | Writes `path.tmp` then `MoveFileEx(REPLACE_EXISTING)` in the user's Documents; inherits the folder ACL, no world-writable temp dir. A crash leaves `*.tmp`, which `load_notes` ignores. |
+| S8 | Privilege level | manifest/installer | **Good** | App runs `asInvoker`; only the MSI elevates (per-machine install). No service, no driver. |
+| S9 | Network / auto-update | — | **None** | No sockets, no updater, no telemetry. |
+| S10 | Clipboard paste size | `app.rs:1447` | **Low** | Paste inserts whatever the clipboard holds (bounded to 8 M chars by S1's scan). Large pastes are slow (one piece-table insert, then full re-layout) but not unsafe. Consider a 16 MB toast cap. |
+
+No Critical issues. The only memory-safety bug is S1; everything else is robustness/DoS-at-the-local-user level.
+
+---
+
+## 3. UI/UX
+
+### Accessibility
+1. **No UI Automation tree (High).** `win.rs:471` answers `WM_GETOBJECT` with a bare `UiaRootObjectId` provider; the custom-drawn editor, toolbar and tabs expose no names, roles or text patterns. Narrator reads the window title and nothing else. This is the single largest UX gap and needs a real `ITextProvider`/fragment tree (multi-day work, not in the top 10).
+2. **No IME composition window (High for CJK users).** There is no `WM_IME_*` handling and no `ImmAssociateContext` setup; typing Japanese/Chinese/Korean cannot compose. At minimum handle `WM_IME_SETCONTEXT`/`WM_IME_COMPOSITION` and draw the composition string.
+3. Keyboard reachability is otherwise decent: `Ctrl+F/H/O/S/Shift+S/W/Tab`, arrows/Home/End/PgUp/PgDn, `F6` chrome cycling, `Esc` dismissal. But `F6` lands on Minimize first (see B-other) and there is no visible focus ring on toolbar buttons — focus is only a subtle fill change.
+4. Contrast: theme tokens in `core/src/theme.rs` are hand-tuned; secondary text on the light theme is around 4.0:1, below WCAG AA for small text. Dark theme is fine.
+5. No reduced-motion or high-contrast (`SystemParametersInfo(SPI_GETHIGHCONTRAST)`) handling; the Mica backdrop ignores the system "transparency effects" setting.
+
+### Windows 11 / Fluent consistency
+- Mica via `DwmSetWindowAttribute` + DComp is correct; the custom titlebar uses the right 40 DIP height and snap-layout hit rects, and the min/max/close glyphs match Segoe Fluent. Good.
+- Divergences: no system context menu on the titlebar (right-click does nothing), no `WM_NCHITTEST` resize border on the DComp surface corners beyond the standard frame, no drag-and-drop, and tabs cannot be reordered or torn off. Acceptable for v1 but noticeable.
+- The delete confirmation is a custom dialog with non-native button order and the inaccurate "cannot be undone" copy.
+
+### Performance / jank
+- Print preview per-frame layout is the worst offender (B10).
+- `WM_TIMER` at 60 Hz unconditionally invalidates (`win.rs:526`) — idle CPU/GPU wake even when the caret isn't blinking. Gate on caret-blink phase or dirty state.
+- `refresh_find` on every keystroke (B3) is the second.
+- Full-document undo snapshots (B1) cause multi-hundred-ms stalls on large notes at each burst boundary.
+
+### Before → after enhancements (implemented where in top 10)
+| Before | After |
+|---|---|
+| Copy with no selection dumps the whole note | Copies current paragraph; empty paragraph → toast |
+| Blank lines in a selection are 3 px slivers | Blank lines highlight full column width |
+| 13th note unreachable, no Open | All notes (≤200) loaded, `Ctrl+O` opens any file |
+| Delete says "cannot be undone" | (deferred; should say "moved to the Recycle Bin") |
+| Print preview stutters on long notes | Preview bounded to 3,000 chars |
+
+---
+
+## 4. Architecture / code quality
+
+**Strengths**
+- Clean crate split: `nrcore` has zero Win32 dependencies and real unit tests (piece table, Markdown escaping, PDF structure, TTF parsing, numbering).
+- Piece table is the right data structure; paragraph-level layouts keep editing O(paragraph).
+- Atomic save with `.tmp` + rename, and a recovery file for unsaved tabs — better than most notepads.
+- Error paths mostly surface toasts rather than `unwrap`; the panic hook writes a log.
+
+**Weaknesses**
+1. **Snapshot undo instead of a command/delta log.** Correct but O(document) memory and time per burst; the direct cause of B1. A delta/inverse-edit log would fix memory and enable fine-grained undo, at the cost of real work in `doc.rs`.
+2. **God modules.** `app.rs` (2467 lines) holds tab state, file I/O, commands, key handling and layout orchestration; `popups.rs` (1345) holds 6 dialogs plus their painting. Splitting into `commands/`, `tabs.rs`, `dialogs/` would make the app layer testable.
+3. **Untested app layer.** All 30 tests are in `nrcore`. Commands like `copy_plain`, `refresh_find`, `save_as` recovery handling are pure-ish and could be tested if tab state were factored out of window handles.
+4. **Duplicated font-family lists** in `app.rs` and `pdf.rs`, and a hardcoded `C:\Windows\Fonts` in `ttf.rs` (breaks on non-default Windows installs).
+5. **`panic = "abort"`** in release plus several `.expect()`/unchecked conversions (clipboard, TTF) means a single bad input kills the process. B2 is exactly this class.
+6. Dead code in `editor.rs` (`checks_map`, task-prefix helpers) suggests half-finished checklist support.
+
+---
+
+## 5. Top 10 actions (severity × effort)
+
+| # | Action | Severity | Effort | Files |
+|---|---|---|---|---|
+| 1 | Size-budgeted undo (evict by bytes, not count) | High | M | `core/src/doc.rs`, `core/src/piecetable.rs`, `app/src/app.rs` |
+| 2 | Bound `clipboard_get` with `GlobalSize` | High | S | `app/src/win.rs` |
+| 3 | Skip find re-scan while the find bar is closed; refresh on open | High | S | `app/src/app.rs` |
+| 4 | Copy current paragraph when selection is collapsed | High | S | `app/src/app.rs` |
+| 5 | Load all notes + add `Ctrl+O` open dialog | High | M | `app/src/app.rs`, `app/src/win.rs` |
+| 6 | Delete/clear recovery file on save, save-as, delete, clean close | Medium | S | `app/src/app.rs` |
+| 7 | Harden `.noterift` loading (size/count/text caps, clamps) | Medium | S | `core/src/json.rs`, `app/src/app.rs` |
+| 8 | WARP fallback for D3D11 device creation | Medium | S | `app/src/gfx.rs` |
+| 9 | Full-width selection rects for empty paragraphs | Low | S | `app/src/editor.rs` |
+| 10 | Bound print-preview text to 3,000 chars | Medium | S | `app/src/popups.rs` |
+
+Ordering rationale: 1–5 are data-loss/UB/UX blockers with small-to-moderate fixes; 6–8 prevent silent resurrection and startup crashes; 9–10 are cheap polish with visible payoff.
