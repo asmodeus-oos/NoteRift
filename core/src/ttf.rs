@@ -196,4 +196,165 @@ impl Font {
 
 fn parse_cmap(cmap: &[u8]) -> Result<(Vec<u16>, Vec<(u32, u32, u32)>), String> {
     let mut bmp = vec![0u16; 0x10000];
-    let mut groups: Vec<(u32, u32, u3
+    let mut groups: Vec<(u32, u32, u32)> = Vec::new();
+    if cmap.len() < 4 {
+        return Err("cmap too short".into());
+    }
+    let n = be16(cmap, 2) as usize;
+    let mut best: Option<(u32, usize)> = None;
+    for i in 0..n {
+        let rec = 4 + i * 8;
+        if rec + 8 > cmap.len() {
+            break;
+        }
+        let plat = be16(cmap, rec);
+        let enc = be16(cmap, rec + 2);
+        let off = be32(cmap, rec + 4) as usize;
+        let score = match (plat, enc) {
+            (3, 10) => 100,
+            (0, 4) | (0, 6) => 90,
+            (3, 1) => 80,
+            (0, 3) => 70,
+            (3, 0) => 60,
+            (1, 0) => 10,
+            _ => 0,
+        };
+        if off + 2 <= cmap.len() {
+            let fmt = be16(cmap, off);
+            let s = score + if fmt == 12 { 5 } else { 0 };
+            if best.map(|(b, _)| s > b).unwrap_or(true) {
+                best = Some((s, off));
+            }
+        }
+    }
+    let off = best.ok_or("no usable cmap subtable")?.1;
+    let fmt = be16(cmap, off);
+    match fmt {
+        4 => {
+            if off + 14 > cmap.len() {
+                return Err("bad cmap4".into());
+            }
+            let seg_x2 = be16(cmap, off + 6) as usize;
+            let seg = seg_x2 / 2;
+            let ends = off + 14;
+            let starts = ends + seg_x2 + 2;
+            let deltas = starts + seg_x2;
+            let ranges = deltas + seg_x2;
+            for s in 0..seg {
+                let eo = ends + s * 2;
+                let so = starts + s * 2;
+                let dof = deltas + s * 2;
+                let ro = ranges + s * 2;
+                if ro + 2 > cmap.len() {
+                    break;
+                }
+                let end = be16(cmap, eo) as u32;
+                let start = be16(cmap, so) as u32;
+                let delta = bei16(cmap, dof) as i32;
+                let range_off = be16(cmap, ro) as usize;
+                if start > end || end > 0xFFFE {
+                    continue;
+                }
+                for c in start..=end {
+                    let g = if range_off == 0 {
+                        (c as i32 + delta) as u16
+                    } else {
+                        let addr = ro + range_off + 2 * (c as usize - start as usize);
+                        if addr + 2 > cmap.len() {
+                            0
+                        } else {
+                            let g0 = be16(cmap, addr) as i32;
+                            if g0 == 0 {
+                                0
+                            } else {
+                                (g0 + delta) as u16
+                            }
+                        }
+                    };
+                    bmp[c as usize] = g;
+                }
+            }
+        }
+        12 => {
+            if off + 16 > cmap.len() {
+                return Err("bad cmap12".into());
+            }
+            let ngroups = be32(cmap, off + 12) as usize;
+            for i in 0..ngroups {
+                let g = off + 16 + i * 12;
+                if g + 12 > cmap.len() {
+                    break;
+                }
+                let a = be32(cmap, g);
+                let b = be32(cmap, g + 4);
+                let sg = be32(cmap, g + 8);
+                if b < a || b - a > 0x10000 {
+                    continue;
+                }
+                if b < 0x10000 {
+                    for c in a..=b {
+                        bmp[c as usize] = (sg + (c - a)) as u16;
+                    }
+                } else {
+                    groups.push((a, b, sg));
+                }
+            }
+        }
+        _ => return Err(format!("unsupported cmap format {fmt}")),
+    }
+    Ok((bmp, groups))
+}
+
+/// A resolved family: regular / bold / italic / bold-italic faces.
+#[derive(Default)]
+pub struct FaceSet {
+    pub regular: Option<Font>,
+    pub bold: Option<Font>,
+    pub italic: Option<Font>,
+    pub bold_italic: Option<Font>,
+    pub family: String,
+    /// True when the requested family had no embeddable face and this set is
+    /// Segoe UI standing in for it.
+    pub fallback: bool,
+}
+
+impl FaceSet {
+    pub fn is_empty(&self) -> bool {
+        self.regular.is_none()
+    }
+
+    pub fn face(&self, bold: bool, italic: bool) -> Option<&Font> {
+        match (bold, italic) {
+            (true, true) => self
+                .bold_italic
+                .as_ref()
+                .or(self.bold.as_ref())
+                .or(self.italic.as_ref())
+                .or(self.regular.as_ref()),
+            (true, false) => self.bold.as_ref().or(self.regular.as_ref()),
+            (false, true) => self.italic.as_ref().or(self.regular.as_ref()),
+            (false, false) => self.regular.as_ref(),
+        }
+    }
+}
+
+/// Windows static face files for the families offered in the font picker.
+/// System face files for a family we know how to embed. `None` means the
+/// family is not embeddable as a static file, so the caller must substitute.
+pub fn faces_for_family(family: &str) -> Option<[&'static str; 4]> {
+    let f = family.to_ascii_lowercase();
+    let m = if f.starts_with("segoe ui") {
+        ["segoeui.ttf", "segoeuib.ttf", "segoeuii.ttf", "segoeuiz.ttf"]
+    } else if f.starts_with("calibri") {
+        ["calibri.ttf", "calibrib.ttf", "calibrii.ttf", "calibriz.ttf"]
+    } else if f.starts_with("arial") {
+        ["arial.ttf", "arialbd.ttf", "ariali.ttf", "arialbi.ttf"]
+    } else if f.starts_with("times") {
+        ["times.ttf", "timesbd.ttf", "timesi.ttf", "timesbi.ttf"]
+    } else if f.starts_with("georgia") {
+        ["georgia.ttf", "georgiab.ttf", "georgiai.ttf", "georgiaz.ttf"]
+    } else if f.starts_with("consolas") {
+        ["consola.ttf", "consolab.ttf", "consolai.ttf", "consolaz.ttf"]
+    } else if f.starts_with("courier") {
+        ["cour.ttf", "courbd.ttf", "couri.ttf", "courbi.ttf"]
+    } else if f.starts_with("verda
