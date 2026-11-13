@@ -154,4 +154,125 @@ fn paint(
                 ),
                 Cmd::Close => {
                     if open {
-                        let _ = sink.EndFigure(D2D1_FIGURE_END_CLO
+                        let _ = sink.EndFigure(D2D1_FIGURE_END_CLOSED);
+                        open = false;
+                    }
+                    continue;
+                }
+            }
+            if !open {
+                // A stray drawing command after a closed figure: reopen it.
+                sink.BeginFigure(pt(0.0, 0.0), D2D1_FIGURE_BEGIN_FILLED);
+                open = true;
+            }
+        }
+        if open {
+            let _ = sink.EndFigure(D2D1_FIGURE_END_CLOSED);
+        }
+        let _ = sink.Close();
+        let brush = g.brush(color);
+        let _ = g.ctx.FillGeometry(&geo, &brush, None::<&ID2D1Brush>);
+        if stroke > 0.0 {
+            // A same-colour outline fattens the fill, which is how the Fluent
+            // 20px artwork is brought up to a comfortable weight at 16-18px.
+            let _ = g.ctx.DrawGeometry(&geo, &brush, stroke, None);
+        }
+    }
+}
+
+/// The formatting letterforms are set in type rather than drawn as Fluent
+/// outlines: a real bold `B` carries the thick/thin modulation of the font, and
+/// `I`/`U`/`S` stay legible at 16px where the Fluent outline glyphs close up
+/// into solid shapes. The underline and strikethrough are drawn as rules so they
+/// sit at the same weight as the letters.
+fn letterform(g: &mut Gfx, kind: Icon, r: Rect, color: Rgba) {
+    let size = r.w.min(r.h).min(20.0);
+    let (ch, bold, italic) = match kind {
+        Icon::Bold => ("B", true, false),
+        Icon::Italic => ("I", false, true),
+        Icon::Underline => ("U", false, false),
+        _ => ("S", false, false),
+    };
+    // Sized past the icon box so the stems carry the same weight as the
+    // flattened Fluent line work either side of them.
+    let fs = size * 1.12;
+    let (_, h) = g.measure_text(ch, "Segoe UI", fs, bold, italic);
+    let (cx, cy) = r.center();
+    let line = Rect::new(cx - size * 0.5, cy - h * 0.5, size, h);
+    g.draw_text(ch, line, "Segoe UI", fs, bold, italic, color, 1);
+    let baseline = line.y + h * 0.80;
+    let half = fs * 0.30;
+    let rule = (size * 0.10).max(1.2);
+    match kind {
+        Icon::Underline => g.line(cx - half, baseline + fs * 0.10, cx + half, baseline + fs * 0.10, color, rule),
+        Icon::Strike => g.line(cx - half, baseline - fs * 0.26, cx + half, baseline - fs * 0.26, color, rule),
+        _ => {}
+    }
+}
+
+/// Share: three nodes joined by two arms, drawn as round-capped strokes with
+/// ringed nodes (Feather's `share-2` geometry, on its 24px grid). The Fluent
+/// set has no share glyph with this read at caption weight.
+fn share_mark(g: &mut Gfx, r: Rect, color: Rgba) {
+    let u = r.w.min(r.h).min(20.0) / 24.0;
+    let (cx, cy) = r.center();
+    let x = |v: f32| cx + (v - 12.0) * u;
+    let y = |v: f32| cy + (v - 12.0) * u;
+    let w = (2.0 * u).max(1.1);
+    let node = 3.0 * u;
+    g.ring(x(18.0), y(5.0), node, color, w);
+    g.ring(x(6.0), y(12.0), node, color, w);
+    g.ring(x(18.0), y(19.0), node, color, w);
+    g.line_round(x(8.59), y(13.51), x(15.42), y(17.49), color, w);
+    g.line_round(x(15.41), y(6.51), x(8.59), y(10.49), color, w);
+}
+
+pub fn icon(g: &mut Gfx, kind: Icon, r: Rect, color: Rgba) {
+    let size = r.w.min(r.h).min(20.0);
+    if size <= 0.0 || color.3 == 0 {
+        return;
+    }
+    if matches!(
+        kind,
+        Icon::Bold | Icon::Italic | Icon::Underline | Icon::Strike
+    ) {
+        letterform(g, kind, r, color);
+        return;
+    }
+    if kind == Icon::Export {
+        share_mark(g, r, color);
+        return;
+    }
+    let s = size / 20.0;
+    let (cx, cy) = r.center();
+    let ox = cx - size * 0.5;
+    let oy = cy - size * 0.5;
+    // The raw 20px Fluent strokes are drawn for a 20px box and read thin on an
+    // 18px toolbar button, so the line is fattened to roughly two pixels.
+    // The Fluent dismiss glyph is one self-crossing contour: outlining it (the
+    // usual fattening) grows its cap slivers into stray hairs, so it is filled
+    // at its authored weight instead.
+    let weight = if kind == Icon::Close { 0.0 } else { size * 0.055 };
+    // One tone for the whole set: the line work alone, in the theme's ink.
+    paint(g, glyph(kind), color, ox, oy, s, weight);
+}
+
+fn dist(a: (f32, f32), b: (f32, f32)) -> f32 {
+    ((a.0 - b.0).powi(2) + (a.1 - b.1).powi(2)).sqrt()
+}
+
+pub fn fill_polygon(g: &mut Gfx, pts: &[(f32, f32)], color: Rgba) {
+    if pts.len() < 3 {
+        return;
+    }
+    unsafe {
+        let Ok(geo) = g.factory.CreatePathGeometry() else {
+            return;
+        };
+        let Ok(sink) = geo.Open() else {
+            return;
+        };
+        sink.BeginFigure(
+            D2D_POINT_2F {
+                x: pts[0].0,
+            
